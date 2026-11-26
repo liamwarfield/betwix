@@ -297,6 +297,23 @@ export const App: React.FC = () => {
     showToast(`Created ${created.path}`);
   };
 
+  const handlePasteImage = useCallback(
+    async (file: File) => {
+      if (!activeDoc) return null;
+      const slug = activeDoc.slug || "misc";
+      try {
+        const res = await api.saveImageAsset(file, slug);
+        showToast(`Saved ${res.localPath}`);
+        void refreshMedia();
+        return { localPath: res.localPath, typstSnippet: res.typstSnippet };
+      } catch (err) {
+        showToast(`Image paste failed: ${err instanceof Error ? err.message : String(err)}`);
+        return null;
+      }
+    },
+    [activeDoc, refreshMedia, showToast]
+  );
+
   const localOnlyCount = mediaInventory?.stats.localOnly ?? 0;
   const missingR2Count = mediaInventory?.stats.expectedMissingInR2 ?? 0;
 
@@ -385,6 +402,7 @@ export const App: React.FC = () => {
             onApplyLintFix={handleApplyLintFix}
             onAddWord={handleAddWord}
             onIgnoreLint={handleIgnoreLint}
+            onPasteImage={handlePasteImage}
           />
 
           <div

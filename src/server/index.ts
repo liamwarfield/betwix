@@ -6,6 +6,7 @@ import {
   listBlogFiles,
   readBlogFile,
   resolveBlogPath,
+  saveLocalImageAsset,
   writeBlogFile,
 } from "./blog";
 import { reflowTypstProse } from "../shared/typstWrap";
@@ -120,6 +121,27 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       const body = await readJsonBody<{ content: string; width?: number }>(req);
       const wrapped = reflowTypstProse(body.content, body.width ?? 80);
       return json({ content: wrapped });
+    }
+    if (pathname === "/api/assets/save" && method === "POST") {
+      const form = await req.formData();
+      const file = form.get("file");
+      const postSlug = String(form.get("postSlug") ?? "").trim();
+      const customName = form.get("filename") ? String(form.get("filename")) : undefined;
+      if (!(file instanceof Blob)) {
+        return errorJson("Missing image file in form data", 400);
+      }
+      if (!postSlug) {
+        return errorJson("Missing postSlug", 400);
+      }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const originalName = customName || ("name" in file && typeof file.name === "string" ? file.name : undefined);
+      const saved = saveLocalImageAsset(cfg, {
+        postSlug,
+        bytes,
+        originalName,
+        contentType: file.type,
+      });
+      return json({ ok: true, ...saved }, 201);
     }
 
     // --- Grammar & Spellcheck ---

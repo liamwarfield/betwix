@@ -39,6 +39,7 @@ interface EditorPaneProps {
   onApplyLintFix: (lint: GrammarLint, replacementText: string) => void;
   onAddWord: (word: string) => Promise<void>;
   onIgnoreLint: (lint: GrammarLint) => Promise<void>;
+  onPasteImage: (file: File) => Promise<{ localPath: string; typstSnippet: string } | null>;
 }
 
 const SNIPPETS: Array<{ label: string; insert: string }> = [
@@ -84,6 +85,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       onApplyLintFix,
       onAddWord,
       onIgnoreLint,
+      onPasteImage,
     },
     ref
   ) => {
@@ -94,6 +96,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
     const onApplyLintRef = useRef(onApplyLintFix);
     const onAddWordRef = useRef(onAddWord);
     const onIgnoreLintRef = useRef(onIgnoreLint);
+    const onPasteImageRef = useRef(onPasteImage);
     const suppressChangeRef = useRef(false);
 
     onChangeRef.current = onChange;
@@ -101,6 +104,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
     onApplyLintRef.current = onApplyLintFix;
     onAddWordRef.current = onAddWord;
     onIgnoreLintRef.current = onIgnoreLint;
+    onPasteImageRef.current = onPasteImage;
 
     // Mount CodeMirror once
     useEffect(() => {
@@ -116,6 +120,64 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
         },
       ]);
 
+      const insertImageSnippets = async (
+        view: EditorView,
+        files: File[],
+        insertPos?: number
+      ) => {
+        const snippets: string[] = [];
+        for (const f of files) {
+          const saved = await onPasteImageRef.current(f);
+          if (saved) snippets.push(saved.typstSnippet);
+        }
+        if (snippets.length === 0) return;
+
+        const block = snippets.join("\n");
+        const sel = view.state.selection.main;
+        const from = insertPos ?? sel.from;
+        const to = insertPos ?? sel.to;
+
+        // Place cursor right inside `alt: "|"` of the last inserted #image(...)
+        const altMarker = 'alt: ""';
+        const altIdx = block.lastIndexOf(altMarker);
+        const cursorPos = altIdx !== -1 ? from + altIdx + altMarker.length - 1 : from + block.length;
+
+        view.dispatch({
+          changes: { from, to, insert: block },
+          selection: { anchor: cursorPos },
+          effects: EditorView.scrollIntoView(cursorPos, { y: "center" }),
+        });
+        view.focus();
+      };
+
+      const imageEventHandlers = EditorView.domEventHandlers({
+        paste(event, view) {
+          const dt = event.clipboardData;
+          if (!dt) return false;
+          const images: File[] = [];
+          for (const item of Array.from(dt.items)) {
+            if (item.kind === "file" && item.type.startsWith("image/")) {
+              const f = item.getAsFile();
+              if (f) images.push(f);
+            }
+          }
+          if (images.length === 0) return false;
+          event.preventDefault();
+          void insertImageSnippets(view, images);
+          return true;
+        },
+        drop(event, view) {
+          const dt = event.dataTransfer;
+          if (!dt || !dt.files || dt.files.length === 0) return false;
+          const images = Array.from(dt.files).filter((f) => f.type.startsWith("image/"));
+          if (images.length === 0) return false;
+          event.preventDefault();
+          const dropPos = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? undefined;
+          void insertImageSnippets(view, images, dropPos);
+          return true;
+        },
+      });
+
       const state = EditorState.create({
         doc: content,
         extensions: [
@@ -130,6 +192,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           EditorView.contentAttributes.of({ class: "cm-80col-guide" }),
           typstLanguage,
           betwixHighlightStyle,
+          imageEventHandlers,
           saveKeymap,
           keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
           EditorView.updateListener.of((update) => {

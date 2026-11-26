@@ -55,6 +55,28 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ content }),
     }),
+  saveImageAsset: async (file: File, postSlug: string) => {
+    const form = new FormData();
+    form.append("file", file, file.name || "image.png");
+    form.append("postSlug", postSlug);
+    const res = await fetch("/api/assets/save", {
+      method: "POST",
+      body: form,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || `Image save failed (${res.status})`);
+    }
+    return data as {
+      ok: boolean;
+      localPath: string;
+      typstPath: string;
+      typstSnippet: string;
+      filename: string;
+      size: number;
+      contentType: string;
+    };
+  },
 
   checkGrammar: (content: string, path?: string) =>
     req<GrammarCheckResponse>("/api/grammar/check", {

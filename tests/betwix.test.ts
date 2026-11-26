@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   classifyBlogFile,
@@ -8,7 +9,7 @@ import {
   setTypstDraftFlag,
 } from "../src/shared/typstMeta";
 import { loadConfig } from "../src/server/config";
-import { listBlogFiles } from "../src/server/blog";
+import { listBlogFiles, saveLocalImageAsset } from "../src/server/blog";
 import { reflowTypstProse } from "../src/shared/typstWrap";
 import { checkTypstGrammar } from "../src/server/grammar";
 import { buildMediaInventory } from "../src/server/media";
@@ -195,6 +196,55 @@ in a story is a good example of this.
       expect(wrappedMusic).toContain('#html.elem("figure", attrs: (class: "viz viz-prompt"), {');
       expect(wrappedMusic).toContain("QUESTIONS = {");
       expect(reflowTypstProse(wrappedMusic, 80)).toBe(wrappedMusic);
+    }
+  });
+
+  test("saveLocalImageAsset writes to assets/<slug>/ and generates #image(...) snippet", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "betwix-img-test-"));
+    try {
+      const tmpCfg = { ...cfg, blogRoot: tmpRoot };
+      const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+
+      // Clipboard screenshot with generic name -> timestamped paste-*.png
+      const pasted = saveLocalImageAsset(tmpCfg, {
+        postSlug: "collections",
+        bytes: fakePng,
+        originalName: "image.png",
+        contentType: "image/png",
+      });
+      expect(pasted.localPath).toMatch(/^assets\/collections\/paste-\d{8}-\d{6}\.png$/);
+      expect(pasted.typstSnippet).toBe(`#image("/${pasted.localPath}", alt: "")`);
+      expect(fs.existsSync(path.join(tmpRoot, pasted.localPath))).toBe(true);
+
+      // Named file preserves name and deduplicates on collision
+      const named1 = saveLocalImageAsset(tmpCfg, {
+        postSlug: "collections",
+        bytes: fakePng,
+        originalName: "My Diagram.png",
+        contentType: "image/png",
+      });
+      expect(named1.localPath).toBe("assets/collections/my-diagram.png");
+      expect(named1.typstSnippet).toBe('#image("/assets/collections/my-diagram.png", alt: "")');
+
+      const named2 = saveLocalImageAsset(tmpCfg, {
+        postSlug: "collections",
+        bytes: fakePng,
+        originalName: "My Diagram.png",
+        contentType: "image/png",
+      });
+      expect(named2.localPath).toBe("assets/collections/my-diagram-2.png");
+
+      // Rejects non-image types
+      expect(() =>
+        saveLocalImageAsset(tmpCfg, {
+          postSlug: "collections",
+          bytes: fakePng,
+          originalName: "script.exe",
+          contentType: "application/octet-stream",
+        })
+      ).toThrow();
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

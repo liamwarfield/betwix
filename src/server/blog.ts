@@ -12,6 +12,106 @@ import type { InternalConfig } from "./config";
 
 const ALLOWED_EXTENSIONS = new Set([".typ", ".scss", ".sass", ".css", ".ts", ".js", ".json", ".py"]);
 
+const IMAGE_MIME_TO_EXT: Record<string, string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+  "image/svg+xml": ".svg",
+  "image/avif": ".avif",
+};
+
+const ALLOWED_IMAGE_EXTS = new Set(Object.values(IMAGE_MIME_TO_EXT));
+
+export interface SavedImageResult {
+  localPath: string; // e.g. "assets/collections/paste-20261126-145500.png"
+  typstPath: string; // e.g. "/assets/collections/paste-20261126-145500.png"
+  typstSnippet: string; // e.g. '#image("/assets/collections/paste-20261126-145500.png", alt: "")'
+  filename: string;
+  size: number;
+  contentType: string;
+}
+
+export function saveLocalImageAsset(
+  cfg: InternalConfig,
+  opts: {
+    postSlug: string;
+    bytes: Uint8Array;
+    originalName?: string;
+    contentType?: string;
+  }
+): SavedImageResult {
+  const slug = opts.postSlug
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (!slug || slug.includes("..")) {
+    throw new Error(`Invalid post slug: "${opts.postSlug}"`);
+  }
+
+  const mime = (opts.contentType ?? "").toLowerCase().split(";")[0].trim();
+  const rawName = (opts.originalName ?? "").trim();
+  const origExt = rawName ? path.extname(rawName).toLowerCase() : "";
+
+  let ext = IMAGE_MIME_TO_EXT[mime] ?? "";
+  if (!ext && ALLOWED_IMAGE_EXTS.has(origExt)) {
+    ext = origExt === ".jpeg" ? ".jpg" : origExt;
+  }
+  if (!ext) {
+    throw new Error(`Unsupported image type: "${mime || origExt || "unknown"}"`);
+  }
+
+  const baseRaw = rawName ? path.basename(rawName, path.extname(rawName)) : "";
+  const isGenericPasteName =
+    !baseRaw || /^(?:image|blob|clipboard|pasted[-_ ]?image)$/i.test(baseRaw);
+
+  let stem: string;
+  if (isGenericPasteName) {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const stamp =
+      `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
+      `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    stem = `paste-${stamp}`;
+  } else {
+    stem =
+      baseRaw
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "image";
+  }
+
+  const assetDirRel = `assets/${slug}`;
+  const assetDirAbs = resolveBlogPath(cfg, assetDirRel);
+  fs.mkdirSync(assetDirAbs, { recursive: true });
+
+  // Avoid clobbering existing files
+  let filename = `${stem}${ext}`;
+  let counter = 2;
+  while (fs.existsSync(path.join(assetDirAbs, filename))) {
+    filename = `${stem}-${counter}${ext}`;
+    counter++;
+  }
+
+  const absTarget = path.join(assetDirAbs, filename);
+  fs.writeFileSync(absTarget, opts.bytes);
+
+  const localPath = `${assetDirRel}/${filename}`;
+  const typstPath = `/${localPath}`;
+  const typstSnippet = `#image("${typstPath}", alt: "")`;
+
+  return {
+    localPath,
+    typstPath,
+    typstSnippet,
+    filename,
+    size: opts.bytes.byteLength,
+    contentType: mime || `image/${ext.slice(1)}`,
+  };
+}
+
 export function resolveBlogPath(cfg: InternalConfig, relPath: string): string {
   const cleaned = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
   if (!cleaned || cleaned.split("/").includes("..")) {
