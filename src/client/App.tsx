@@ -305,13 +305,45 @@ export const App: React.FC = () => {
         const res = await api.saveImageAsset(file, slug);
         showToast(`Saved ${res.localPath}`);
         void refreshMedia();
-        return { localPath: res.localPath, typstSnippet: res.typstSnippet };
+        return {
+          localPath: res.localPath,
+          typstPath: res.typstPath,
+          typstSnippet: res.typstSnippet,
+        };
       } catch (err) {
         showToast(`Image paste failed: ${err instanceof Error ? err.message : String(err)}`);
         return null;
       }
     },
     [activeDoc, refreshMedia, showToast]
+  );
+
+  const handleUndoPastedImage = useCallback(
+    async (localPath: string) => {
+      try {
+        const res = await api.deleteLocalImageAsset(localPath);
+        if (res.deleted) {
+          showToast(`Undid paste — removed ${localPath}`);
+          void refreshMedia();
+        }
+      } catch (err) {
+        showToast(`Failed to remove ${localPath}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [refreshMedia, showToast]
+  );
+
+  const handleRedoPastedImage = useCallback(
+    async (file: File, localPath: string) => {
+      try {
+        await api.restoreImageAsset(file, localPath);
+        showToast(`Restored ${localPath}`);
+        void refreshMedia();
+      } catch (err) {
+        showToast(`Failed to restore ${localPath}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [refreshMedia, showToast]
   );
 
   const localOnlyCount = mediaInventory?.stats.localOnly ?? 0;
@@ -403,6 +435,8 @@ export const App: React.FC = () => {
             onAddWord={handleAddWord}
             onIgnoreLint={handleIgnoreLint}
             onPasteImage={handlePasteImage}
+            onUndoPastedImage={handleUndoPastedImage}
+            onRedoPastedImage={handleRedoPastedImage}
           />
 
           <div

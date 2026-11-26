@@ -9,7 +9,12 @@ import {
   setTypstDraftFlag,
 } from "../src/shared/typstMeta";
 import { loadConfig } from "../src/server/config";
-import { listBlogFiles, saveLocalImageAsset } from "../src/server/blog";
+import {
+  deleteLocalImageAsset,
+  listBlogFiles,
+  restoreLocalImageAsset,
+  saveLocalImageAsset,
+} from "../src/server/blog";
 import { reflowTypstProse } from "../src/shared/typstWrap";
 import { checkTypstGrammar } from "../src/server/grammar";
 import { buildMediaInventory } from "../src/server/media";
@@ -233,6 +238,24 @@ in a story is a good example of this.
         contentType: "image/png",
       });
       expect(named2.localPath).toBe("assets/collections/my-diagram-2.png");
+
+      // Deleting pasted images works and cleans up empty directories; restore brings them back
+      const del1 = deleteLocalImageAsset(tmpCfg, named2.localPath);
+      expect(del1.deleted).toBe(true);
+      expect(fs.existsSync(path.join(tmpRoot, named2.localPath))).toBe(false);
+
+      restoreLocalImageAsset(tmpCfg, named2.localPath, fakePng);
+      expect(fs.existsSync(path.join(tmpRoot, named2.localPath))).toBe(true);
+
+      // Deleting all files in assets/collections cleans up the empty directory
+      deleteLocalImageAsset(tmpCfg, pasted.localPath);
+      deleteLocalImageAsset(tmpCfg, named1.localPath);
+      deleteLocalImageAsset(tmpCfg, named2.localPath);
+      expect(fs.existsSync(path.join(tmpRoot, "assets/collections"))).toBe(false);
+
+      // Rejects deleting outside assets/ or non-image files
+      expect(() => deleteLocalImageAsset(tmpCfg, "content/collections.typ")).toThrow();
+      expect(() => deleteLocalImageAsset(tmpCfg, "assets/collections/data.js")).toThrow();
 
       // Rejects non-image types
       expect(() =>

@@ -112,6 +112,58 @@ export function saveLocalImageAsset(
   };
 }
 
+export function deleteLocalImageAsset(
+  cfg: InternalConfig,
+  localPath: string
+): { deleted: boolean; localPath: string } {
+  const norm = localPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!norm.startsWith("assets/")) {
+    throw new Error(`Refusing to delete path outside assets/: "${localPath}"`);
+  }
+  const ext = path.extname(norm).toLowerCase();
+  if (!ALLOWED_IMAGE_EXTS.has(ext) && ext !== ".jpeg") {
+    throw new Error(`Refusing to delete non-image file: "${localPath}"`);
+  }
+  const abs = resolveBlogPath(cfg, norm);
+  if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+    return { deleted: false, localPath: norm };
+  }
+  fs.unlinkSync(abs);
+
+  // If the post's asset folder is now completely empty, remove it cleanly
+  const parentDir = path.dirname(abs);
+  const assetsRoot = resolveBlogPath(cfg, "assets");
+  if (parentDir !== assetsRoot && parentDir.startsWith(assetsRoot + path.sep)) {
+    try {
+      if (fs.readdirSync(parentDir).length === 0) {
+        fs.rmdirSync(parentDir);
+      }
+    } catch {
+      // ignore if non-empty or busy
+    }
+  }
+  return { deleted: true, localPath: norm };
+}
+
+export function restoreLocalImageAsset(
+  cfg: InternalConfig,
+  localPath: string,
+  bytes: Uint8Array
+): { restored: boolean; localPath: string } {
+  const norm = localPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!norm.startsWith("assets/")) {
+    throw new Error(`Refusing to restore path outside assets/: "${localPath}"`);
+  }
+  const ext = path.extname(norm).toLowerCase();
+  if (!ALLOWED_IMAGE_EXTS.has(ext) && ext !== ".jpeg") {
+    throw new Error(`Refusing to restore non-image file: "${localPath}"`);
+  }
+  const abs = resolveBlogPath(cfg, norm);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, bytes);
+  return { restored: true, localPath: norm };
+}
+
 export function resolveBlogPath(cfg: InternalConfig, relPath: string): string {
   const cleaned = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
   if (!cleaned || cleaned.split("/").includes("..")) {

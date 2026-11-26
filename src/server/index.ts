@@ -3,9 +3,11 @@ import path from "node:path";
 import type { ConfigUpdatePayload } from "../shared/types";
 import {
   createBlogPage,
+  deleteLocalImageAsset,
   listBlogFiles,
   readBlogFile,
   resolveBlogPath,
+  restoreLocalImageAsset,
   saveLocalImageAsset,
   writeBlogFile,
 } from "./blog";
@@ -142,6 +144,23 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
         contentType: file.type,
       });
       return json({ ok: true, ...saved }, 201);
+    }
+    if (pathname === "/api/assets/local" && method === "DELETE") {
+      const body = await readJsonBody<{ localPath: string }>(req);
+      if (!body.localPath) return errorJson("Missing localPath", 400);
+      const res = deleteLocalImageAsset(cfg, body.localPath);
+      return json({ ok: true, ...res });
+    }
+    if (pathname === "/api/assets/restore" && method === "POST") {
+      const form = await req.formData();
+      const file = form.get("file");
+      const localPath = String(form.get("localPath") ?? "").trim();
+      if (!(file instanceof Blob) || !localPath) {
+        return errorJson("Missing file or localPath", 400);
+      }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const res = restoreLocalImageAsset(cfg, localPath, bytes);
+      return json({ ok: true, ...res });
     }
 
     // --- Grammar & Spellcheck ---

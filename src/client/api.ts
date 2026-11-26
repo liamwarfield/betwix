@@ -77,6 +77,25 @@ export const api = {
       contentType: string;
     };
   },
+  deleteLocalImageAsset: (localPath: string) =>
+    req<{ ok: boolean; deleted: boolean; localPath: string }>("/api/assets/local", {
+      method: "DELETE",
+      body: JSON.stringify({ localPath }),
+    }),
+  restoreImageAsset: async (file: File, localPath: string) => {
+    const form = new FormData();
+    form.append("file", file, file.name || "image.png");
+    form.append("localPath", localPath);
+    const res = await fetch("/api/assets/restore", {
+      method: "POST",
+      body: form,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || `Image restore failed (${res.status})`);
+    }
+    return data as { ok: boolean; restored: boolean; localPath: string };
+  },
 
   checkGrammar: (content: string, path?: string) =>
     req<GrammarCheckResponse>("/api/grammar/check", {

@@ -8,7 +8,7 @@ import {
   keymap,
   lineNumbers,
 } from "@codemirror/view";
-import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from "@codemirror/commands";
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { setDiagnostics, type Diagnostic } from "@codemirror/lint";
 import { Save, WrapText, Eye, EyeOff } from "lucide-react";
@@ -39,7 +39,11 @@ interface EditorPaneProps {
   onApplyLintFix: (lint: GrammarLint, replacementText: string) => void;
   onAddWord: (word: string) => Promise<void>;
   onIgnoreLint: (lint: GrammarLint) => Promise<void>;
-  onPasteImage: (file: File) => Promise<{ localPath: string; typstSnippet: string } | null>;
+  onPasteImage: (
+    file: File
+  ) => Promise<{ localPath: string; typstPath: string; typstSnippet: string } | null>;
+  onUndoPastedImage: (localPath: string) => Promise<void>;
+  onRedoPastedImage: (file: File, localPath: string) => Promise<void>;
 }
 
 const SNIPPETS: Array<{ label: string; insert: string }> = [
@@ -86,6 +90,8 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       onAddWord,
       onIgnoreLint,
       onPasteImage,
+      onUndoPastedImage,
+      onRedoPastedImage,
     },
     ref
   ) => {
@@ -97,6 +103,11 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
     const onAddWordRef = useRef(onAddWord);
     const onIgnoreLintRef = useRef(onIgnoreLint);
     const onPasteImageRef = useRef(onPasteImage);
+    const onUndoPastedImageRef = useRef(onUndoPastedImage);
+    const onRedoPastedImageRef = useRef(onRedoPastedImage);
+    const pastedImagesRef = useRef<
+      Map<string, { localPath: string; typstPath: string; file: File; deleted: boolean }>
+    >(new Map());
     const suppressChangeRef = useRef(false);
 
     onChangeRef.current = onChange;
@@ -105,6 +116,8 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
     onAddWordRef.current = onAddWord;
     onIgnoreLintRef.current = onIgnoreLint;
     onPasteImageRef.current = onPasteImage;
+    onUndoPastedImageRef.current = onUndoPastedImage;
+    onRedoPastedImageRef.current = onRedoPastedImage;
 
     // Mount CodeMirror once
     useEffect(() => {
@@ -128,7 +141,15 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
         const snippets: string[] = [];
         for (const f of files) {
           const saved = await onPasteImageRef.current(f);
-          if (saved) snippets.push(saved.typstSnippet);
+          if (saved) {
+            snippets.push(saved.typstSnippet);
+            pastedImagesRef.current.set(saved.typstPath, {
+              localPath: saved.localPath,
+              typstPath: saved.typstPath,
+              file: f,
+              deleted: false,
+            });
+          }
         }
         if (snippets.length === 0) return;
 
@@ -146,6 +167,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           changes: { from, to, insert: block },
           selection: { anchor: cursorPos },
           effects: EditorView.scrollIntoView(cursorPos, { y: "center" }),
+          annotations: isolateHistory.of("full"),
         });
         view.focus();
       };
@@ -197,7 +219,27 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
           EditorView.updateListener.of((update) => {
             if (update.docChanged && !suppressChangeRef.current) {
-              onChangeRef.current(update.state.doc.toString());
+              const nextText = update.state.doc.toString();
+              onChangeRef.current(nextText);
+
+              if (pastedImagesRef.current.size > 0) {
+                const isUndo = update.transactions.some((tr) => tr.isUserEvent("undo"));
+                const isRedo = update.transactions.some((tr) => tr.isUserEvent("redo"));
+                if (isUndo || isRedo) {
+                  const prevText = update.startState.doc.toString();
+                  for (const entry of pastedImagesRef.current.values()) {
+                    const wasPresent = prevText.includes(entry.typstPath);
+                    const isPresent = nextText.includes(entry.typstPath);
+                    if (isUndo && wasPresent && !isPresent && !entry.deleted) {
+                      entry.deleted = true;
+                      void onUndoPastedImageRef.current(entry.localPath);
+                    } else if (isRedo && !wasPresent && isPresent && entry.deleted) {
+                      entry.deleted = false;
+                      void onRedoPastedImageRef.current(entry.file, entry.localPath);
+                    }
+                  }
+                }
+              }
             }
           }),
         ],
@@ -222,6 +264,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       if (!view || !doc) return;
       const currentPath = view.state.field(pathField);
       if (currentPath !== doc.path) {
+        pastedImagesRef.current.clear();
         suppressChangeRef.current = true;
         view.dispatch({
           changes: { from: 0, to: view.state.doc.length, insert: content },
