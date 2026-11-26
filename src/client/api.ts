@@ -123,5 +123,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ baseUrl }),
     }),
-  deployBlog: () => req<CommandResult>("/api/workflow/deploy", { method: "POST" }),
+  deployBlog: (target: "staging" | "production" = "production") =>
+    req<CommandResult>("/api/workflow/deploy", {
+      method: "POST",
+      body: JSON.stringify({ target }),
+    }),
 };

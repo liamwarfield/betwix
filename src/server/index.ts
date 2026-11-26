@@ -265,7 +265,11 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       return json(await runTwylaBuild(cfg, body.baseUrl));
     }
     if (pathname === "/api/workflow/deploy" && method === "POST") {
-      return json(await runBlogDeploy(cfg));
+      const body = await readJsonBody<{ target?: "staging" | "production" }>(req).catch(() => ({
+        target: "production" as const,
+      }));
+      const target = body.target === "staging" ? "staging" : "production";
+      return json(await runBlogDeploy(cfg, target));
     }
 
     return errorJson(`Not found: ${method} ${pathname}`, 404);

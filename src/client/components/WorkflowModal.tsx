@@ -1,5 +1,14 @@
 import React, { useEffect, useState } from "react";
-import { GitBranch, Hammer, RefreshCw, Rocket, UploadCloud, X } from "lucide-react";
+import {
+  ExternalLink,
+  FlaskConical,
+  GitBranch,
+  Hammer,
+  RefreshCw,
+  Rocket,
+  UploadCloud,
+  X,
+} from "lucide-react";
 import type { CommandResult, GitStatusResponse } from "../../shared/types";
 import { api } from "../api";
 
@@ -58,16 +67,26 @@ export const WorkflowModal: React.FC<WorkflowModalProps> = ({ onClose, onToast }
     }
   };
 
-  const handleDeploy = async () => {
-    if (!confirm("Build with --base-url https://blog.lwarfield.dev and deploy to Cloudflare Workers (--env production)?")) {
+  const handleDeploy = async (target: "staging" | "production") => {
+    const promptMsg =
+      target === "staging"
+        ? "Build with --base-url https://round-rice-d424.liam-warfield.workers.dev and deploy to your staging worker (wrangler deploy)?"
+        : "Build with --base-url https://blog.lwarfield.dev and deploy to production (wrangler deploy --env production)?";
+    if (!confirm(promptMsg)) {
       return;
     }
-    setBusy("deploy");
+    setBusy(`deploy:${target}`);
     setCmdResult(null);
     try {
-      const res = await api.deployBlog();
+      const res = await api.deployBlog(target);
       setCmdResult(res);
-      if (res.ok) onToast("Deployed to blog.lwarfield.dev!");
+      if (res.ok) {
+        onToast(
+          target === "staging"
+            ? "Deployed to staging (round-rice-d424.liam-warfield.workers.dev)!"
+            : "Deployed to production (blog.lwarfield.dev)!"
+        );
+      }
     } finally {
       setBusy(null);
     }
@@ -94,15 +113,48 @@ export const WorkflowModal: React.FC<WorkflowModalProps> = ({ onClose, onToast }
 
         <div className="modal-body">
           {/* Quick Build & Deploy Actions */}
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <button className="btn" onClick={handleBuild} disabled={busy !== null}>
               <Hammer size={13} />
               {busy === "build" ? "Building…" : "Run twyla build"}
             </button>
-            <button className="btn btn-primary" onClick={handleDeploy} disabled={busy !== null}>
-              <Rocket size={13} />
-              {busy === "deploy" ? "Deploying…" : "Build & Deploy (blog.lwarfield.dev)"}
+            <button
+              className="btn"
+              onClick={() => handleDeploy("staging")}
+              disabled={busy !== null}
+              title="twyla build + wrangler deploy (round-rice-d424)"
+            >
+              <FlaskConical size={13} />
+              {busy === "deploy:staging" ? "Deploying Staging…" : "Deploy Staging (round-rice-d424)"}
             </button>
+            <button
+              className="btn btn-primary"
+              onClick={() => handleDeploy("production")}
+              disabled={busy !== null}
+              title="twyla build + wrangler deploy --env production (lwarfield-blog)"
+            >
+              <Rocket size={13} />
+              {busy === "deploy:production" ? "Deploying Prod…" : "Deploy Prod (blog.lwarfield.dev)"}
+            </button>
+          </div>
+
+          <div style={{ display: "flex", gap: 14, fontSize: 11.5, color: "var(--muted)" }}>
+            <a
+              href="https://round-rice-d424.liam-warfield.workers.dev/"
+              target="_blank"
+              rel="noreferrer"
+              style={{ color: "var(--accent)", display: "inline-flex", alignItems: "center", gap: 4, textDecoration: "none" }}
+            >
+              Staging worker <ExternalLink size={11} />
+            </a>
+            <a
+              href="https://blog.lwarfield.dev/"
+              target="_blank"
+              rel="noreferrer"
+              style={{ color: "var(--accent)", display: "inline-flex", alignItems: "center", gap: 4, textDecoration: "none" }}
+            >
+              Production site <ExternalLink size={11} />
+            </a>
           </div>
 
           {/* Git Status */}

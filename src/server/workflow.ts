@@ -119,23 +119,33 @@ export async function runTwylaBuild(
   return execCmd(args, cfg.blogRoot);
 }
 
-export async function runBlogDeploy(cfg: InternalConfig): Promise<CommandResult> {
-  const build = await runTwylaBuild(cfg, "https://blog.lwarfield.dev");
+export type DeployTarget = "staging" | "production";
+
+export async function runBlogDeploy(
+  cfg: InternalConfig,
+  target: DeployTarget = "production"
+): Promise<CommandResult> {
+  const isProd = target === "production";
+  const baseUrl = isProd
+    ? "https://blog.lwarfield.dev"
+    : "https://round-rice-d424.liam-warfield.workers.dev";
+  const build = await runTwylaBuild(cfg, baseUrl);
   if (!build.ok) {
     return {
       ...build,
-      stderr: `twyla build failed before deploy:\n${build.stderr}`,
+      stderr: `twyla build failed before ${target} deploy:\n${build.stderr}`,
     };
   }
   const wranglerParts = splitShellCommand(cfg.wranglerCmd);
-  const deploy = await execCmd(
-    [...wranglerParts, "deploy", "--env", "production"],
-    cfg.blogRoot
-  );
+  const deployArgs = isProd
+    ? [...wranglerParts, "deploy", "--env", "production"]
+    : [...wranglerParts, "deploy"];
+  const deploy = await execCmd(deployArgs, cfg.blogRoot);
+  const label = isProd ? "wrangler deploy --env production" : "wrangler deploy (staging: round-rice-d424)";
   return {
     ok: deploy.ok,
     exitCode: deploy.exitCode,
-    stdout: `=== twyla build ===\n${build.stdout}\n=== wrangler deploy --env production ===\n${deploy.stdout}`,
+    stdout: `=== twyla build --base-url ${baseUrl} ===\n${build.stdout}\n=== ${label} ===\n${deploy.stdout}`,
     stderr: [build.stderr, deploy.stderr].filter(Boolean).join("\n"),
     durationMs: build.durationMs + deploy.durationMs,
   };
