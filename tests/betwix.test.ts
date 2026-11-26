@@ -96,7 +96,31 @@ describe("Real blog repository integration", () => {
       expect(collectionsSrc.slice(l.from, l.to)).toBe(l.problemText);
     }
 
-    // Emoji offset test on Gemini Decision post (contains 😉 on line 69)
+    // Emoji offset test: verify exact UTF-16 alignment after surrogate-pair emoji 😉
+    const emojiSample = "Hello 😉 world christmas speling with GCP.\n";
+    const emojiRes = await checkTypstGrammar(cfg, emojiSample, "content/test.typ");
+    const christmasLint = emojiRes.lints.find((l) => l.problemText === "christmas");
+    expect(christmasLint).toBeDefined();
+    expect(emojiSample.slice(christmasLint!.from, christmasLint!.to)).toBe("christmas");
+    expect(emojiRes.lints.some((l) => l.problemText === "speling")).toBe(true);
+    // GCP should not be flagged (in default dictionary)
+    expect(emojiRes.lints.some((l) => l.problemText === "GCP")).toBe(false);
+
+    // Typst HTML blocks (#html.elem(...)) should not produce spellcheck lints
+    const htmlSample = `#html.elem("figure", attrs: (class: "viz viz-prompt"), {
+  html.elem("div", attrs: (class: "vp-card"), {
+    html.elem("div", attrs: (class: "vp-part vp-persp"), {
+      html.span(class: "vp-tag")[\`PERSPECTIVE\`]
+    })
+  })
+})
+
+Real prose with a speling mistake outside HTML.
+`;
+    const htmlRes = await checkTypstGrammar(cfg, htmlSample, "content/test.typ");
+    expect(htmlRes.lints.map((l) => l.problemText)).toEqual(["speling"]);
+
+    // Emoji & HTML block test on real Gemini Decision post (contains 😉 on line 69 and #html.elem blocks)
     const musicSrc = fs.readFileSync(
       path.join(cfg.blogRoot, "content", "what-music-does-decision-gemini-like.typ"),
       "utf8"
@@ -108,6 +132,7 @@ describe("Real blog repository integration", () => {
     );
     for (const l of musicRes.lints) {
       expect(musicSrc.slice(l.from, l.to)).toBe(l.problemText);
+      expect(["vp", "persp", "viz"]).not.toContain(l.problemText.toLowerCase());
     }
   });
 

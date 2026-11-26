@@ -63,8 +63,53 @@ export const App: React.FC = () => {
   const [showWorkflow, setShowWorkflow] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
+  // Resizable editor/preview split (percentage of .panes width)
+  const [splitPercent, setSplitPercent] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("betwix:splitPercent"));
+      if (Number.isFinite(saved) && saved >= 20 && saved <= 80) return saved;
+    } catch {
+      // ignore
+    }
+    return 50;
+  });
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const panesRef = useRef<HTMLDivElement | null>(null);
+
   const editorRef = useRef<EditorHandle | null>(null);
   const dirty = activeDoc !== null && content !== savedContent;
+
+  const startSplitDrag = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    setDraggingSplit(true);
+    const panesEl = panesRef.current;
+    if (!panesEl) return;
+
+    const onMove = (ev: MouseEvent) => {
+      const rect = panesEl.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const pct = ((ev.clientX - rect.left) / rect.width) * 100;
+      const clamped = Math.max(22, Math.min(78, pct));
+      setSplitPercent(clamped);
+    };
+    const onUp = () => {
+      setDraggingSplit(false);
+      document.body.style.cursor = "";
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    document.body.style.cursor = "col-resize";
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("betwix:splitPercent", String(Math.round(splitPercent * 10) / 10));
+    } catch {
+      // ignore
+    }
+  }, [splitPercent]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -306,7 +351,7 @@ export const App: React.FC = () => {
           onCreatePage={handleCreatePage}
         />
 
-        <div className="panes">
+        <div className={`panes ${draggingSplit ? "dragging-split" : ""}`} ref={panesRef}>
           <EditorPane
             ref={editorRef}
             doc={activeDoc}
@@ -315,12 +360,24 @@ export const App: React.FC = () => {
             saving={saving}
             autoSave={autoSave}
             lints={lints}
+            style={{ width: `${splitPercent}%` }}
             onChange={setContent}
             onSave={() => void handleSave()}
             onToggleAutoSave={() => setAutoSave((v) => !v)}
             onWrapLines={() => void handleWrapLines()}
             wrapping={wrapping}
             onApplyLintFix={handleApplyLintFix}
+            onAddWord={handleAddWord}
+            onIgnoreLint={handleIgnoreLint}
+          />
+
+          <div
+            className="pane-splitter"
+            role="separator"
+            aria-orientation="vertical"
+            title="Drag to resize editor and preview (double-click to reset 50/50)"
+            onMouseDown={startSplitDrag}
+            onDoubleClick={() => setSplitPercent(50)}
           />
 
           <section className="right-pane">

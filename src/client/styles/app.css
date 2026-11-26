@@ -349,18 +349,58 @@ button {
 }
 
 .editor-pane {
-  flex: 1 1 50%;
-  min-width: 340px;
+  flex: 0 0 auto;
+  min-width: 260px;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  border-right: 1px solid var(--border);
   background: var(--bg-0);
 }
 
+.pane-splitter {
+  width: 6px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  background: var(--bg-1);
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  position: relative;
+  transition: background 0.12s;
+  user-select: none;
+}
+
+.pane-splitter::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 2px;
+  height: 36px;
+  border-radius: 99px;
+  background: var(--border-strong);
+  transition: background 0.12s, height 0.12s;
+}
+
+.pane-splitter:hover,
+.panes.dragging-split .pane-splitter {
+  background: var(--accent-soft);
+}
+
+.pane-splitter:hover::after,
+.panes.dragging-split .pane-splitter::after {
+  background: var(--accent);
+  height: 52px;
+}
+
+.panes.dragging-split .preview-iframe {
+  pointer-events: none;
+  user-select: none;
+}
+
 .right-pane {
-  flex: 1 1 50%;
-  min-width: 340px;
+  flex: 1 1 0;
+  min-width: 280px;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -498,19 +538,34 @@ button {
 }
 
 .cm-diagnostic {
-  padding: 6px 10px !important;
+  padding: 8px 10px !important;
   font-family: var(--font-sans) !important;
   font-size: 12.5px !important;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  max-width: 440px;
+}
+
+.cm-diagnosticText {
+  width: 100%;
+  margin-bottom: 2px;
 }
 
 .cm-diagnosticAction {
   background: var(--accent-soft) !important;
   color: var(--accent) !important;
   border: 1px solid rgba(76, 149, 240, 0.35) !important;
-  border-radius: 4px !important;
-  padding: 2px 7px !important;
-  margin-left: 6px !important;
+  border-radius: 5px !important;
+  padding: 2px 8px !important;
+  margin-left: 0 !important;
+  font-size: 11.5px !important;
   font-weight: 500;
+}
+
+.cm-diagnosticAction:hover {
+  background: rgba(76, 149, 240, 0.28) !important;
 }
 
 /* Right Pane Tabs */
@@ -621,7 +676,7 @@ button {
   white-space: pre-wrap;
 }
 
-/* Proofread Panel */
+/* Proofread & Media Panels */
 .panel-scroll {
   flex: 1;
   min-height: 0;
@@ -630,6 +685,10 @@ button {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.panel-scroll > * {
+  flex-shrink: 0;
 }
 
 .lint-card {
@@ -731,6 +790,7 @@ button {
   border-radius: 8px;
   background: var(--bg-2);
   overflow: hidden;
+  flex-shrink: 0;
 }
 
 .media-group-head {
@@ -738,11 +798,14 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 8px 10px;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 9px 11px;
+  min-height: 38px;
   background: var(--bg-2);
   border: 0;
   text-align: left;
+  cursor: pointer;
 }
 
 .media-group-head:hover {

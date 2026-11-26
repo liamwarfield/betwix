@@ -30,12 +30,15 @@ interface EditorPaneProps {
   saving: boolean;
   autoSave: boolean;
   lints: GrammarLint[];
+  style?: React.CSSProperties;
   onChange: (next: string) => void;
   onSave: () => void;
   onToggleAutoSave: () => void;
   onWrapLines: () => void;
   wrapping: boolean;
   onApplyLintFix: (lint: GrammarLint, replacementText: string) => void;
+  onAddWord: (word: string) => Promise<void>;
+  onIgnoreLint: (lint: GrammarLint) => Promise<void>;
 }
 
 const SNIPPETS: Array<{ label: string; insert: string }> = [
@@ -72,12 +75,15 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       saving,
       autoSave,
       lints,
+      style,
       onChange,
       onSave,
       onToggleAutoSave,
       onWrapLines,
       wrapping,
       onApplyLintFix,
+      onAddWord,
+      onIgnoreLint,
     },
     ref
   ) => {
@@ -86,11 +92,15 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
     const onChangeRef = useRef(onChange);
     const onSaveRef = useRef(onSave);
     const onApplyLintRef = useRef(onApplyLintFix);
+    const onAddWordRef = useRef(onAddWord);
+    const onIgnoreLintRef = useRef(onIgnoreLint);
     const suppressChangeRef = useRef(false);
 
     onChangeRef.current = onChange;
     onSaveRef.current = onSave;
     onApplyLintRef.current = onApplyLintFix;
+    onAddWordRef.current = onAddWord;
+    onIgnoreLintRef.current = onIgnoreLint;
 
     // Mount CodeMirror once
     useEffect(() => {
@@ -172,12 +182,9 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
         const to = Math.max(from, Math.min(lint.to, docLen));
         if (from === to && lint.suggestions.length === 0) continue;
 
-        diags.push({
-          from,
-          to,
-          severity: lint.severity,
-          message: `[${lint.kindPretty}] ${lint.message}`,
-          actions: lint.suggestions.slice(0, 3).map((sug) => {
+        const actions: Array<NonNullable<Diagnostic["actions"]>[number]> = lint.suggestions
+          .slice(0, 3)
+          .map((sug) => {
             const label =
               sug.kind === "remove"
                 ? "Remove"
@@ -196,7 +203,31 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
                 onApplyLintRef.current(lint, insert);
               },
             };
-          }),
+          });
+
+        const isSingleWord = /^[A-Za-z][A-Za-z0-9'-]*$/.test(lint.problemText);
+        if ((lint.severity === "error" || lint.kind === "Spelling") && isSingleWord) {
+          actions.push({
+            name: `+ Add "${lint.problemText}" to dictionary`,
+            apply() {
+              void onAddWordRef.current(lint.problemText);
+            },
+          });
+        }
+
+        actions.push({
+          name: "Dismiss",
+          apply() {
+            void onIgnoreLintRef.current(lint);
+          },
+        });
+
+        diags.push({
+          from,
+          to,
+          severity: lint.severity,
+          message: `[${lint.kindPretty}] ${lint.message}`,
+          actions,
         });
       }
 
@@ -275,7 +306,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
     };
 
     return (
-      <section className="editor-pane">
+      <section className="editor-pane" style={style}>
         <div className="pane-toolbar">
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             <span
