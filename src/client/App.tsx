@@ -1,0 +1,431 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Cloud,
+  Eye,
+  GitBranch,
+  Settings,
+  SpellCheck,
+} from "lucide-react";
+import type {
+  BlogDocument,
+  BlogFileSummary,
+  GrammarLint,
+  MediaInventory,
+  PublicConfig,
+  TwylaStatus,
+} from "../shared/types";
+import { api } from "./api";
+import { EditorPane, type EditorHandle } from "./components/EditorPane";
+import { MediaPanel } from "./components/MediaPanel";
+import { PreviewPane } from "./components/PreviewPane";
+import { ProofreadPanel } from "./components/ProofreadPanel";
+import { SettingsModal } from "./components/SettingsModal";
+import { Sidebar } from "./components/Sidebar";
+import { WorkflowModal } from "./components/WorkflowModal";
+
+type RightTab = "preview" | "proofread" | "media";
+
+export const App: React.FC = () => {
+  const [config, setConfig] = useState<PublicConfig | null>(null);
+  const [files, setFiles] = useState<BlogFileSummary[]>([]);
+  const [activeDoc, setActiveDoc] = useState<BlogDocument | null>(null);
+  const [content, setContent] = useState("");
+  const [savedContent, setSavedContent] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [autoSave, setAutoSave] = useState(true);
+  const [wrapping, setWrapping] = useState(false);
+
+  const [rightTab, setRightTab] = useState<RightTab>("preview");
+  const [twylaStatus, setTwylaStatus] = useState<TwylaStatus>({
+    running: false,
+    port: 1112,
+    state: "starting",
+    pagesCount: null,
+    assetsCount: null,
+    lastBuildText: null,
+    errorText: null,
+    logs: [],
+  });
+
+  // Grammar state
+  const [lints, setLints] = useState<GrammarLint[]>([]);
+  const [lintLoading, setLintLoading] = useState(false);
+  const [lintEngines, setLintEngines] = useState<string[]>([]);
+  const [lintDurationMs, setLintDurationMs] = useState(0);
+  const [lintWarning, setLintWarning] = useState<string | undefined>();
+
+  // Media / R2 state
+  const [mediaInventory, setMediaInventory] = useState<MediaInventory | null>(null);
+  const [mediaLoading, setMediaLoading] = useState(false);
+
+  // Modals & toast
+  const [showSettings, setShowSettings] = useState(false);
+  const [showWorkflow, setShowWorkflow] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const editorRef = useRef<EditorHandle | null>(null);
+  const dirty = activeDoc !== null && content !== savedContent;
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3200);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  const refreshFiles = useCallback(async () => {
+    const res = await api.listFiles();
+    setFiles(res.files);
+    return res.files;
+  }, []);
+
+  const refreshMedia = useCallback(async () => {
+    setMediaLoading(true);
+    try {
+      const inv = await api.getMedia(true);
+      setMediaInventory(inv);
+    } catch (err) {
+      showToast(`Media scan failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setMediaLoading(false);
+    }
+  }, [showToast]);
+
+  const openFile = useCallback(
+    async (relPath: string) => {
+      try {
+        const doc = await api.readFile(relPath);
+        setActiveDoc(doc);
+        setContent(doc.content);
+        setSavedContent(doc.content);
+      } catch (err) {
+        showToast(`Failed to open ${relPath}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [showToast]
+  );
+
+  // Initial boot
+  useEffect(() => {
+    void api.getConfig().then(setConfig).catch(() => {});
+    void refreshFiles().then((list) => {
+      const firstPost = list.find((f) => f.category === "post") ?? list[0];
+      if (firstPost) void openFile(firstPost.path);
+    });
+    void refreshMedia();
+
+    // Live Twyla SSE stream
+    const es = new EventSource("/api/twyla/events");
+    es.onmessage = (ev) => {
+      try {
+        setTwylaStatus(JSON.parse(ev.data) as TwylaStatus);
+      } catch {
+        // ignore
+      }
+    };
+    return () => es.close();
+  }, [refreshFiles, openFile, refreshMedia]);
+
+  // Save file
+  const handleSave = useCallback(async () => {
+    if (!activeDoc || content === savedContent) return;
+    setSaving(true);
+    try {
+      const updated = await api.saveFile(activeDoc.path, content);
+      setActiveDoc(updated);
+      setSavedContent(content);
+      void refreshFiles();
+    } catch (err) {
+      showToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  }, [activeDoc, content, savedContent, refreshFiles, showToast]);
+
+  // Debounced auto-save when enabled
+  useEffect(() => {
+    if (!autoSave || !dirty) return;
+    const t = setTimeout(() => {
+      void handleSave();
+    }, 550);
+    return () => clearTimeout(t);
+  }, [autoSave, dirty, content, handleSave]);
+
+  // Debounced grammar check
+  const runGrammarCheck = useCallback(
+    async (text: string, filePath?: string) => {
+      if (!filePath || !filePath.endsWith(".typ")) {
+        setLints([]);
+        return;
+      }
+      setLintLoading(true);
+      try {
+        const res = await api.checkGrammar(text, filePath);
+        setLints(res.lints);
+        setLintEngines(res.engines);
+        setLintDurationMs(res.durationMs);
+        setLintWarning(res.warning);
+      } catch (err) {
+        setLintWarning(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLintLoading(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!activeDoc) return;
+    const t = setTimeout(() => {
+      void runGrammarCheck(content, activeDoc.path);
+    }, 450);
+    return () => clearTimeout(t);
+  }, [content, activeDoc?.path, runGrammarCheck]);
+
+  const handleWrapLines = async () => {
+    setWrapping(true);
+    try {
+      const res = await api.wrapLines(content);
+      editorRef.current?.replaceAllContent(res.content);
+      showToast("Wrapped prose lines to 80 columns (Ctrl+Z to undo)");
+    } catch (err) {
+      showToast(`Wrap failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setWrapping(false);
+    }
+  };
+
+  const handleApplyLintFix = useCallback((lint: GrammarLint, insertText: string) => {
+    editorRef.current?.applyReplacement(lint.from, lint.to, insertText);
+  }, []);
+
+  const handleAddWord = useCallback(
+    async (word: string) => {
+      await api.addDictionaryWord(word);
+      showToast(`Added "${word}" to dictionary`);
+      if (activeDoc) void runGrammarCheck(content, activeDoc.path);
+    },
+    [activeDoc, content, runGrammarCheck, showToast]
+  );
+
+  const handleIgnoreLint = useCallback(
+    async (lint: GrammarLint) => {
+      await api.ignoreLint(lint.problemText, lint.message);
+      setLints((prev) => prev.filter((l) => l.id !== lint.id));
+    },
+    []
+  );
+
+  const handleNavigateFromPreview = useCallback(
+    (blogPath: string) => {
+      const normalized = blogPath.replace(/\/?$/, "/");
+      const match = files.find((f) => f.previewUrl === normalized);
+      if (match && match.path !== activeDoc?.path) {
+        void openFile(match.path);
+      }
+    },
+    [files, activeDoc?.path, openFile]
+  );
+
+  const handleCreatePage = async (payload: {
+    slug: string;
+    title: string;
+    kind: "post" | "section";
+    description?: string;
+    draft?: boolean;
+    createAssetDir?: boolean;
+  }) => {
+    const created = await api.createPage(payload);
+    await refreshFiles();
+    setActiveDoc(created);
+    setContent(created.content);
+    setSavedContent(created.content);
+    showToast(`Created ${created.path}`);
+  };
+
+  const localOnlyCount = mediaInventory?.stats.localOnly ?? 0;
+  const missingR2Count = mediaInventory?.stats.expectedMissingInR2 ?? 0;
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="topbar-left">
+          <div className="brand">
+            <span className="brand-mark">B</span>
+            <span>Betwix</span>
+          </div>
+
+          <span
+            className={`status-pill ${
+              twylaStatus.state === "ready"
+                ? "ok"
+                : twylaStatus.state === "error"
+                  ? "err"
+                  : "warn"
+            }`}
+            title={twylaStatus.errorText ?? twylaStatus.lastBuildText ?? "Twyla dev server"}
+          >
+            Twyla:{" "}
+            {twylaStatus.state === "ready"
+              ? twylaStatus.lastBuildText ?? "Ready"
+              : twylaStatus.state === "error"
+                ? "Compile error"
+                : twylaStatus.state}
+          </span>
+        </div>
+
+        <div className="topbar-right">
+          <button className="btn btn-sm" onClick={() => setShowWorkflow(true)}>
+            <GitBranch size={13} />
+            Git / Publish
+          </button>
+          <button
+            className="btn btn-sm"
+            onClick={() => setShowSettings(true)}
+            title="Configure blog root, Twyla, Wrangler, and R2 credentials"
+          >
+            <Settings size={13} />
+            Settings
+          </button>
+        </div>
+      </header>
+
+      <div className="workspace">
+        <Sidebar
+          files={files}
+          activePath={activeDoc?.path ?? null}
+          dirtyPath={dirty ? activeDoc?.path ?? null : null}
+          onSelect={(p) => {
+            if (dirty && !confirm("You have unsaved changes. Switch files anyway?")) return;
+            void openFile(p);
+          }}
+          onRefresh={() => void refreshFiles()}
+          onCreatePage={handleCreatePage}
+        />
+
+        <div className="panes">
+          <EditorPane
+            ref={editorRef}
+            doc={activeDoc}
+            content={content}
+            dirty={dirty}
+            saving={saving}
+            autoSave={autoSave}
+            lints={lints}
+            onChange={setContent}
+            onSave={() => void handleSave()}
+            onToggleAutoSave={() => setAutoSave((v) => !v)}
+            onWrapLines={() => void handleWrapLines()}
+            wrapping={wrapping}
+            onApplyLintFix={handleApplyLintFix}
+          />
+
+          <section className="right-pane">
+            <div className="pane-toolbar">
+              <div className="tabs">
+                <button
+                  className={`tab-btn ${rightTab === "preview" ? "active" : ""}`}
+                  onClick={() => setRightTab("preview")}
+                >
+                  <Eye size={13} />
+                  Preview
+                </button>
+                <button
+                  className={`tab-btn ${rightTab === "proofread" ? "active" : ""}`}
+                  onClick={() => setRightTab("proofread")}
+                >
+                  <SpellCheck size={13} />
+                  Proofread
+                  <span
+                    className={`badge-count ${
+                      lints.some((l) => l.severity === "error")
+                        ? "err"
+                        : lints.length > 0
+                          ? "warn"
+                          : ""
+                    }`}
+                  >
+                    {lints.length}
+                  </span>
+                </button>
+                <button
+                  className={`tab-btn ${rightTab === "media" ? "active" : ""}`}
+                  onClick={() => setRightTab("media")}
+                >
+                  <Cloud size={13} />
+                  R2 Media
+                  <span
+                    className={`badge-count ${
+                      missingR2Count > 0 ? "err" : localOnlyCount > 0 ? "warn" : ""
+                    }`}
+                    title={`${localOnlyCount} local-only, ${missingR2Count} missing in R2`}
+                  >
+                    {localOnlyCount > 0 ? `${localOnlyCount} local` : mediaInventory?.stats.total ?? 0}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {rightTab === "preview" && (
+              <PreviewPane
+                previewUrl={activeDoc?.previewUrl ?? "/"}
+                twylaStatus={twylaStatus}
+                onNavigateFromPreview={handleNavigateFromPreview}
+                onRestartTwyla={() => void api.restartTwyla().then(setTwylaStatus)}
+              />
+            )}
+
+            {rightTab === "proofread" && (
+              <ProofreadPanel
+                lints={lints}
+                loading={lintLoading}
+                engines={lintEngines}
+                durationMs={lintDurationMs}
+                warning={lintWarning}
+                onRecheck={() => activeDoc && void runGrammarCheck(content, activeDoc.path)}
+                onJumpToLint={(lint) => editorRef.current?.scrollToRange(lint.from, lint.to)}
+                onApplyFix={handleApplyLintFix}
+                onAddWord={handleAddWord}
+                onIgnoreLint={handleIgnoreLint}
+              />
+            )}
+
+            {rightTab === "media" && (
+              <MediaPanel
+                inventory={mediaInventory}
+                loading={mediaLoading}
+                currentPostSlug={activeDoc?.slug ?? null}
+                onRefresh={() => void refreshMedia()}
+                onOpenSettings={() => setShowSettings(true)}
+                onInsertSnippet={(snippet) => editorRef.current?.insertAtCursor(snippet)}
+                onToast={showToast}
+              />
+            )}
+          </section>
+        </div>
+      </div>
+
+      {showSettings && config && (
+        <SettingsModal
+          config={config}
+          onUpdated={(next) => {
+            setConfig(next);
+            showToast("Settings saved");
+            void refreshFiles();
+            void refreshMedia();
+          }}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {showWorkflow && (
+        <WorkflowModal onClose={() => setShowWorkflow(false)} onToast={showToast} />
+      )}
+
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+};

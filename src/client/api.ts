@@ -1,0 +1,127 @@
+import type {
+  BlogDocument,
+  BlogFileSummary,
+  CommandResult,
+  ConfigUpdatePayload,
+  GitStatusResponse,
+  GrammarCheckResponse,
+  MediaInventory,
+  PublicConfig,
+  TwylaStatus,
+} from "../shared/types";
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      ...(init?.body ? { "content-type": "application/json" } : {}),
+      ...(init?.headers ?? {}),
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export const api = {
+  getConfig: () => req<PublicConfig>("/api/config"),
+  updateConfig: (patch: ConfigUpdatePayload) =>
+    req<PublicConfig>("/api/config", { method: "PUT", body: JSON.stringify(patch) }),
+
+  listFiles: () => req<{ files: BlogFileSummary[] }>("/api/files"),
+  readFile: (path: string) =>
+    req<BlogDocument>(`/api/file?path=${encodeURIComponent(path)}`),
+  saveFile: (path: string, content: string) =>
+    req<BlogDocument>("/api/file", {
+      method: "PUT",
+      body: JSON.stringify({ path, content }),
+    }),
+  createPage: (payload: {
+    slug: string;
+    title: string;
+    kind: "post" | "section";
+    description?: string;
+    draft?: boolean;
+    createAssetDir?: boolean;
+  }) =>
+    req<BlogDocument>("/api/files/create", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  wrapLines: (content: string) =>
+    req<{ content: string }>("/api/wrap-lines", {
+      method: "POST",
+      body: JSON.stringify({ content }),
+    }),
+
+  checkGrammar: (content: string, path?: string) =>
+    req<GrammarCheckResponse>("/api/grammar/check", {
+      method: "POST",
+      body: JSON.stringify({ content, path }),
+    }),
+  getDictionary: () => req<{ words: string[] }>("/api/grammar/dictionary"),
+  addDictionaryWord: (word: string) =>
+    req<{ words: string[] }>("/api/grammar/dictionary", {
+      method: "POST",
+      body: JSON.stringify({ word }),
+    }),
+  removeDictionaryWord: (word: string) =>
+    req<{ words: string[] }>("/api/grammar/dictionary", {
+      method: "DELETE",
+      body: JSON.stringify({ word }),
+    }),
+  ignoreLint: (problemText: string, message: string) =>
+    req<{ ok: boolean }>("/api/grammar/ignore", {
+      method: "POST",
+      body: JSON.stringify({ problemText, message }),
+    }),
+
+  getMedia: (verifySample = false) =>
+    req<MediaInventory>(`/api/media${verifySample ? "?verifySample=1" : ""}`),
+  verifyMediaHead: (keys: string[]) =>
+    req<{ results: Record<string, { exists: boolean; status: number; size: number | null }> }>(
+      "/api/media/verify-head",
+      {
+        method: "POST",
+        body: JSON.stringify({ keys }),
+      }
+    ),
+  uploadMediaToR2: (payload: {
+    localPath: string;
+    r2Key: string;
+    contentType?: string;
+    recordInManifest?: boolean;
+  }) =>
+    req<{ ok: boolean; method: string; r2Url: string; key: string }>("/api/media/upload", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  uploadDirToR2: (payload: { localDir: string; keyPrefix: string; contentType?: string }) =>
+    req<{ ok: boolean; stdout: string; stderr: string }>("/api/media/upload-dir", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteMediaFromR2: (keys: string[]) =>
+    req<{ ok: boolean; deleted: string[]; method: string }>("/api/media/delete", {
+      method: "POST",
+      body: JSON.stringify({ keys }),
+    }),
+
+  getTwylaStatus: () => req<TwylaStatus>("/api/twyla/status"),
+  restartTwyla: () => req<TwylaStatus>("/api/twyla/restart", { method: "POST" }),
+
+  getGitStatus: () => req<GitStatusResponse>("/api/workflow/git"),
+  commitAndPush: (message: string, push: boolean) =>
+    req<CommandResult>("/api/workflow/commit", {
+      method: "POST",
+      body: JSON.stringify({ message, push }),
+    }),
+  buildBlog: (baseUrl?: string) =>
+    req<CommandResult>("/api/workflow/build", {
+      method: "POST",
+      body: JSON.stringify({ baseUrl }),
+    }),
+  deployBlog: () => req<CommandResult>("/api/workflow/deploy", { method: "POST" }),
+};

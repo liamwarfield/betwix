@@ -1,0 +1,365 @@
+import React, { useEffect, useImperativeHandle, useRef } from "react";
+import { EditorState, StateEffect, StateField } from "@codemirror/state";
+import {
+  EditorView,
+  drawSelection,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  keymap,
+  lineNumbers,
+} from "@codemirror/view";
+import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
+import { setDiagnostics, type Diagnostic } from "@codemirror/lint";
+import { Save, WrapText, Eye, EyeOff } from "lucide-react";
+import type { BlogDocument, GrammarLint } from "../../shared/types";
+import { setTypstDraftFlag } from "../../shared/typstMeta";
+import { betwixHighlightStyle, typstLanguage } from "../typstLanguage";
+
+export interface EditorHandle {
+  scrollToRange: (from: number, to: number) => void;
+  applyReplacement: (from: number, to: number, insert: string) => void;
+  insertAtCursor: (text: string) => void;
+  replaceAllContent: (nextContent: string) => void;
+}
+
+interface EditorPaneProps {
+  doc: BlogDocument | null;
+  content: string;
+  dirty: boolean;
+  saving: boolean;
+  autoSave: boolean;
+  lints: GrammarLint[];
+  onChange: (next: string) => void;
+  onSave: () => void;
+  onToggleAutoSave: () => void;
+  onWrapLines: () => void;
+  wrapping: boolean;
+  onApplyLintFix: (lint: GrammarLint, replacementText: string) => void;
+}
+
+const SNIPPETS: Array<{ label: string; insert: string }> = [
+  { label: "#link", insert: '#link("https://")[text]' },
+  { label: "#footnote", insert: "#footnote[note]" },
+  { label: "#image", insert: '#image("/assets/SLUG/file.png", alt: "")' },
+  {
+    label: "#image-compare",
+    insert:
+      '#image-compare(\n  "/assets/SLUG/left.png",\n  "/assets/SLUG/right.png",\n  left-label: "Before",\n  right-label: "After",\n  caption: "",\n)',
+  },
+  {
+    label: "#carousel",
+    insert: '#carousel(\n  image("/assets/SLUG/slide-1.png", alt: ""),\n  image("/assets/SLUG/slide-2.png", alt: ""),\n)',
+  },
+  { label: "blockquote", insert: "#html.blockquote[\n  \n]" },
+];
+
+const setPathEffect = StateEffect.define<string>();
+const pathField = StateField.define<string>({
+  create: () => "",
+  update(val, tr) {
+    for (const e of tr.effects) if (e.is(setPathEffect)) return e.value;
+    return val;
+  },
+});
+
+export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
+  (
+    {
+      doc,
+      content,
+      dirty,
+      saving,
+      autoSave,
+      lints,
+      onChange,
+      onSave,
+      onToggleAutoSave,
+      onWrapLines,
+      wrapping,
+      onApplyLintFix,
+    },
+    ref
+  ) => {
+    const hostRef = useRef<HTMLDivElement | null>(null);
+    const viewRef = useRef<EditorView | null>(null);
+    const onChangeRef = useRef(onChange);
+    const onSaveRef = useRef(onSave);
+    const onApplyLintRef = useRef(onApplyLintFix);
+    const suppressChangeRef = useRef(false);
+
+    onChangeRef.current = onChange;
+    onSaveRef.current = onSave;
+    onApplyLintRef.current = onApplyLintFix;
+
+    // Mount CodeMirror once
+    useEffect(() => {
+      if (!hostRef.current) return;
+      const saveKeymap = keymap.of([
+        {
+          key: "Mod-s",
+          preventDefault: true,
+          run: () => {
+            onSaveRef.current();
+            return true;
+          },
+        },
+      ]);
+
+      const state = EditorState.create({
+        doc: content,
+        extensions: [
+          pathField,
+          lineNumbers(),
+          highlightActiveLineGutter(),
+          highlightActiveLine(),
+          drawSelection(),
+          history(),
+          highlightSelectionMatches(),
+          EditorView.lineWrapping,
+          EditorView.contentAttributes.of({ class: "cm-80col-guide" }),
+          typstLanguage,
+          betwixHighlightStyle,
+          saveKeymap,
+          keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
+          EditorView.updateListener.of((update) => {
+            if (update.docChanged && !suppressChangeRef.current) {
+              onChangeRef.current(update.state.doc.toString());
+            }
+          }),
+        ],
+      });
+
+      const view = new EditorView({
+        state,
+        parent: hostRef.current,
+      });
+      viewRef.current = view;
+
+      return () => {
+        view.destroy();
+        viewRef.current = null;
+      };
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
+    // Reset document when switching files
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view || !doc) return;
+      const currentPath = view.state.field(pathField);
+      if (currentPath !== doc.path) {
+        suppressChangeRef.current = true;
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: content },
+          selection: { anchor: 0 },
+          effects: setPathEffect.of(doc.path),
+        });
+        view.dispatch(setDiagnostics(view.state, []));
+        suppressChangeRef.current = false;
+      }
+    }, [doc?.path]);
+
+    // Push grammar diagnostics into CodeMirror
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      const docLen = view.state.doc.length;
+      const diags: Diagnostic[] = [];
+
+      for (const lint of lints) {
+        const from = Math.max(0, Math.min(lint.from, docLen));
+        const to = Math.max(from, Math.min(lint.to, docLen));
+        if (from === to && lint.suggestions.length === 0) continue;
+
+        diags.push({
+          from,
+          to,
+          severity: lint.severity,
+          message: `[${lint.kindPretty}] ${lint.message}`,
+          actions: lint.suggestions.slice(0, 3).map((sug) => {
+            const label =
+              sug.kind === "remove"
+                ? "Remove"
+                : sug.kind === "insert_after"
+                  ? `Insert "${sug.text}"`
+                  : `→ "${sug.text}"`;
+            return {
+              name: label,
+              apply(v) {
+                const insert =
+                  sug.kind === "remove"
+                    ? ""
+                    : sug.kind === "insert_after"
+                      ? v.state.sliceDoc(from, to) + sug.text
+                      : sug.text;
+                onApplyLintRef.current(lint, insert);
+              },
+            };
+          }),
+        });
+      }
+
+      view.dispatch(setDiagnostics(view.state, diags));
+    }, [lints]);
+
+    useImperativeHandle(ref, () => ({
+      scrollToRange(from: number, to: number) {
+        const view = viewRef.current;
+        if (!view) return;
+        const max = view.state.doc.length;
+        const a = Math.max(0, Math.min(from, max));
+        const b = Math.max(a, Math.min(to, max));
+        view.dispatch({
+          selection: { anchor: a, head: b },
+          effects: EditorView.scrollIntoView(a, { y: "center" }),
+        });
+        view.focus();
+      },
+      applyReplacement(from: number, to: number, insert: string) {
+        const view = viewRef.current;
+        if (!view) return;
+        const max = view.state.doc.length;
+        const a = Math.max(0, Math.min(from, max));
+        const b = Math.max(a, Math.min(to, max));
+        view.dispatch({
+          changes: { from: a, to: b, insert },
+          selection: { anchor: a + insert.length },
+          effects: EditorView.scrollIntoView(a, { y: "center" }),
+        });
+        view.focus();
+      },
+      insertAtCursor(text: string) {
+        const view = viewRef.current;
+        if (!view) return;
+        const sel = view.state.selection.main;
+        view.dispatch({
+          changes: { from: sel.from, to: sel.to, insert: text },
+          selection: { anchor: sel.from + text.length },
+          effects: EditorView.scrollIntoView(sel.from, { y: "center" }),
+        });
+        view.focus();
+      },
+      replaceAllContent(nextContent: string) {
+        const view = viewRef.current;
+        if (!view) return;
+        const current = view.state.doc.toString();
+        if (current === nextContent) return;
+        view.dispatch({
+          changes: { from: 0, to: current.length, insert: nextContent },
+        });
+      },
+    }));
+
+    const isTypstContent = Boolean(doc?.path.startsWith("content/") && doc.path.endsWith(".typ"));
+
+    const handleToggleDraft = () => {
+      if (!doc || !viewRef.current) return;
+      const next = setTypstDraftFlag(viewRef.current.state.doc.toString(), !doc.meta.draft);
+      viewRef.current.dispatch({
+        changes: { from: 0, to: viewRef.current.state.doc.length, insert: next },
+      });
+    };
+
+    const insertSnippet = (raw: string) => {
+      const slug = doc?.slug && doc.slug !== "home" ? doc.slug : "post-slug";
+      const expanded = raw.replaceAll("SLUG", slug);
+      const view = viewRef.current;
+      if (!view) return;
+      const sel = view.state.selection.main;
+      view.dispatch({
+        changes: { from: sel.from, to: sel.to, insert: expanded },
+        selection: { anchor: sel.from + expanded.length },
+      });
+      view.focus();
+    };
+
+    return (
+      <section className="editor-pane">
+        <div className="pane-toolbar">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+            <span
+              style={{
+                fontFamily: "var(--font-mono)",
+                fontSize: 12,
+                color: "var(--ink)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+              title={doc?.path}
+            >
+              {doc?.path ?? "No file selected"}
+            </span>
+            {dirty && <span className="status-pill warn">Unsaved</span>}
+            {isTypstContent && doc && (
+              <button
+                className={`btn btn-sm ${doc.meta.draft ? "btn-danger" : ""}`}
+                onClick={handleToggleDraft}
+                title="Toggle draft: true/false in #set document(...)"
+              >
+                {doc.meta.draft ? <EyeOff size={12} /> : <Eye size={12} />}
+                {doc.meta.draft ? "Draft" : "Published"}
+              </button>
+            )}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {isTypstContent && (
+              <button
+                className="btn btn-sm"
+                onClick={onWrapLines}
+                disabled={wrapping}
+                title="Wrap prose lines to 80 columns using wrap-lines.py (undoable)"
+              >
+                <WrapText size={13} />
+                {wrapping ? "Wrapping…" : "Wrap 80"}
+              </button>
+            )}
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                fontSize: 11.5,
+                color: "var(--ink-2)",
+                cursor: "pointer",
+                padding: "0 4px",
+              }}
+              title="Automatically save 500ms after typing so Twyla live-reloads"
+            >
+              <input type="checkbox" checked={autoSave} onChange={onToggleAutoSave} />
+              <span>Auto-save</span>
+            </label>
+            <button
+              className={`btn btn-sm ${dirty ? "btn-primary" : ""}`}
+              onClick={onSave}
+              disabled={!doc || saving || !dirty}
+              title="Save (Ctrl/Cmd+S)"
+            >
+              <Save size={13} />
+              {saving ? "Saving…" : "Save"}
+            </button>
+          </div>
+        </div>
+
+        {isTypstContent && (
+          <div className="snippet-bar">
+            <span style={{ fontSize: 10.5, color: "var(--muted)", marginRight: 4 }}>Insert:</span>
+            {SNIPPETS.map((s) => (
+              <button
+                key={s.label}
+                className="snippet-chip"
+                onClick={() => insertSnippet(s.insert)}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="editor-host" ref={hostRef} />
+      </section>
+    );
+  }
+);
