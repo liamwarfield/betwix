@@ -32,7 +32,13 @@ export const App: React.FC = () => {
   const [content, setContent] = useState("");
   const [savedContent, setSavedContent] = useState("");
   const [saving, setSaving] = useState(false);
-  const [autoSave, setAutoSave] = useState(true);
+  const [autoSave, setAutoSave] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("betwix:autoSave") === "true";
+    } catch {
+      return false;
+    }
+  });
   const [wrapping, setWrapping] = useState(false);
 
   const [rightTab, setRightTab] = useState<RightTab>("preview");
@@ -363,7 +369,17 @@ export const App: React.FC = () => {
             style={{ width: `${splitPercent}%` }}
             onChange={setContent}
             onSave={() => void handleSave()}
-            onToggleAutoSave={() => setAutoSave((v) => !v)}
+            onToggleAutoSave={() =>
+              setAutoSave((v) => {
+                const next = !v;
+                try {
+                  localStorage.setItem("betwix:autoSave", String(next));
+                } catch {
+                  // ignore
+                }
+                return next;
+              })
+            }
             onWrapLines={() => void handleWrapLines()}
             wrapping={wrapping}
             onApplyLintFix={handleApplyLintFix}
