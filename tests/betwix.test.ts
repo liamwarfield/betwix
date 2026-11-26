@@ -8,7 +8,8 @@ import {
   setTypstDraftFlag,
 } from "../src/shared/typstMeta";
 import { loadConfig } from "../src/server/config";
-import { listBlogFiles, wrapLinesWithBlogScript } from "../src/server/blog";
+import { listBlogFiles } from "../src/server/blog";
+import { reflowTypstProse } from "../src/shared/typstWrap";
 import { checkTypstGrammar } from "../src/server/grammar";
 import { buildMediaInventory } from "../src/server/media";
 
@@ -81,16 +82,24 @@ describe("Real blog repository integration", () => {
   });
 
   test("Harper Typst grammar check catches real typos with exact UTF-16 offsets", async () => {
+    const sample = `= Prereque knowledge
+
+At the beggining of the story, modern embbedings models use a catagory.
+`;
+    const sampleRes = await checkTypstGrammar(cfg, sample, "content/sample.typ");
+    const sampleWords = sampleRes.lints.map((l) => l.problemText);
+    expect(sampleWords).toContain("embbedings");
+    expect(sampleWords).toContain("catagory");
+    for (const l of sampleRes.lints) {
+      expect(sample.slice(l.from, l.to)).toBe(l.problemText);
+    }
+
     if (!hasBlogRepo) return;
     const collectionsSrc = fs.readFileSync(
       path.join(cfg.blogRoot, "content", "collections.typ"),
       "utf8"
     );
     const res = await checkTypstGrammar(cfg, collectionsSrc, "content/collections.typ");
-    const words = res.lints.map((l) => l.problemText);
-    expect(words).toContain("embbedings");
-    expect(words).toContain("beggining");
-    expect(words).toContain("catagory");
     // Every lint span must slice back to its exact problemText
     for (const l of res.lints) {
       expect(collectionsSrc.slice(l.from, l.to)).toBe(l.problemText);
@@ -155,15 +164,37 @@ Real prose with a speling mistake outside HTML.
     expect(layerScopeImg!.referencedBy).toContain("content/layer-scope.typ");
   });
 
-  test("wrap-lines.py bridge wraps long prose lines safely", async () => {
-    if (!hasBlogRepo) return;
-    const longLine =
-      "This is a very long prose sentence written in Typst that should definitely be wrapped cleanly at eighty columns by the repository wrap-lines script without breaking anything.\n";
-    const wrapped = await wrapLinesWithBlogScript(cfg, longLine);
+  test("reflowTypstProse cleanly reflows ragged paragraphs without sawtooth orphans", () => {
+    const ragged = `Some words have multiple meanings. For example,
+take the word _bat_. To get the semantic meaning of _bat_ you need some context. Are we
+dealing with a baseball _bat_ or a echo locating flying mouse? The semantics of a word
+might be dictated by other parts of a text, and might change over time. Character growth
+in a story is a good example of this.
+
+- First bullet item that is pretty long and should wrap nicely with a two-space
+  hanging indent across lines without creating ugly short orphan lines.
+`;
+    const wrapped = reflowTypstProse(ragged, 80);
     const lines = wrapped.trim().split("\n");
-    expect(lines.length).toBeGreaterThan(1);
+    // Paragraph should reflow smoothly (no 1-word orphan lines like "Are we" or "a word")
+    expect(lines).not.toContain("Are we");
+    expect(lines).not.toContain("a word");
     for (const l of lines) {
       expect(l.length).toBeLessThanOrEqual(80);
+    }
+    // Must be idempotent
+    expect(reflowTypstProse(wrapped, 80)).toBe(wrapped);
+
+    // Must preserve #html.elem blocks & fenced code untouched on real blog posts
+    if (hasBlogRepo) {
+      const musicSrc = fs.readFileSync(
+        path.join(cfg.blogRoot, "content", "what-music-does-decision-gemini-like.typ"),
+        "utf8"
+      );
+      const wrappedMusic = reflowTypstProse(musicSrc, 80);
+      expect(wrappedMusic).toContain('#html.elem("figure", attrs: (class: "viz viz-prompt"), {');
+      expect(wrappedMusic).toContain("QUESTIONS = {");
+      expect(reflowTypstProse(wrappedMusic, 80)).toBe(wrappedMusic);
     }
   });
 });

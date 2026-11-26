@@ -6,9 +6,9 @@ import {
   listBlogFiles,
   readBlogFile,
   resolveBlogPath,
-  wrapLinesWithBlogScript,
   writeBlogFile,
 } from "./blog";
+import { reflowTypstProse } from "../shared/typstWrap";
 import {
   loadConfig,
   loadPersonalDictionary,
@@ -117,8 +117,8 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       return json(createBlogPage(cfg, body), 201);
     }
     if (pathname === "/api/wrap-lines" && method === "POST") {
-      const body = await readJsonBody<{ content: string }>(req);
-      const wrapped = await wrapLinesWithBlogScript(cfg, body.content);
+      const body = await readJsonBody<{ content: string; width?: number }>(req);
+      const wrapped = reflowTypstProse(body.content, body.width ?? 80);
       return json({ content: wrapped });
     }
 
