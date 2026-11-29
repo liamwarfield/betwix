@@ -13,13 +13,11 @@ import type {
   GrammarLint,
   MediaInventory,
   PublicConfig,
-  ThreeWayMergeResult,
   TwylaStatus,
 } from "../shared/types";
 import { api, SaveConflictError } from "./api";
 import { EditorPane, type EditorHandle } from "./components/EditorPane";
 import { MediaPanel } from "./components/MediaPanel";
-import { MergeModal } from "./components/MergeModal";
 import { PreviewPane } from "./components/PreviewPane";
 import { ProofreadPanel } from "./components/ProofreadPanel";
 import { SettingsModal } from "./components/SettingsModal";
@@ -67,10 +65,12 @@ export const App: React.FC = () => {
   const [mediaInventory, setMediaInventory] = useState<MediaInventory | null>(null);
   const [mediaLoading, setMediaLoading] = useState(false);
 
-  // External disk change & 3-way merge state
+  // External disk change & inline VS Code merge state
   const [externalDiskDoc, setExternalDiskDoc] = useState<BlogDocument | null>(null);
-  const [mergeResult, setMergeResult] = useState<ThreeWayMergeResult | null>(null);
   const [mergingExternal, setMergingExternal] = useState(false);
+  const [preMergeContent, setPreMergeContent] = useState<string | null>(null);
+  const [mergeTargetDiskDoc, setMergeTargetDiskDoc] = useState<BlogDocument | null>(null);
+  const [activeConflictTotal, setActiveConflictTotal] = useState(0);
 
   // Modals & toast
   const [showSettings, setShowSettings] = useState(false);
@@ -168,7 +168,9 @@ export const App: React.FC = () => {
         setContent(doc.content);
         setSavedContent(doc.content);
         setExternalDiskDoc(null);
-        setMergeResult(null);
+        setPreMergeContent(null);
+        setMergeTargetDiskDoc(null);
+        setActiveConflictTotal(0);
       } catch (err) {
         showToast(`Failed to open ${relPath}: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -181,38 +183,34 @@ export const App: React.FC = () => {
     if (!cur) return;
     try {
       const diskDoc = await api.readFile(cur.path);
-      // Verify user didn't switch files while fetching
       if (activeDocRef.current?.path !== cur.path) return;
       const currentSaved = savedContentRef.current;
       const currentEditor = contentRef.current;
 
       if (diskDoc.content === currentSaved) {
-        return; // Disk matches our last known saved snapshot (e.g. our own save)
+        return;
       }
 
       if (currentEditor === currentSaved) {
-        // Editor is clean — auto-reload external changes seamlessly (preserving scroll & undo)
         editorRef.current?.replaceAllContent(diskDoc.content);
         setActiveDoc(diskDoc);
         setContent(diskDoc.content);
         setSavedContent(diskDoc.content);
         setExternalDiskDoc(null);
-        setMergeResult(null);
+        setPreMergeContent(null);
+        setMergeTargetDiskDoc(null);
         void refreshFiles();
         showToast(`Reloaded external changes to ${cur.path}`);
         return;
       }
 
       if (diskDoc.content === currentEditor) {
-        // Disk now matches our editor buffer
         setActiveDoc(diskDoc);
         setSavedContent(diskDoc.content);
         setExternalDiskDoc(null);
-        setMergeResult(null);
         return;
       }
 
-      // Both editor and disk have diverged -> surface non-destructive banner + 3-way merge
       setExternalDiskDoc(diskDoc);
     } catch {
       // ignore transient read errors while external tool writes
@@ -271,6 +269,10 @@ export const App: React.FC = () => {
   // Save file (optimistic concurrency prevents clobbering external/agent edits)
   const handleSave = useCallback(async () => {
     if (!activeDoc || content === savedContent) return;
+    if (activeConflictTotal > 0) {
+      showToast("Resolve remaining inline merge blocks before saving");
+      return;
+    }
     if (externalDiskDoc) {
       showToast("File changed on disk — merge, reload, or click Keep Mine first");
       return;
@@ -283,6 +285,8 @@ export const App: React.FC = () => {
       setActiveDoc(updated);
       setSavedContent(content);
       setExternalDiskDoc(null);
+      setPreMergeContent(null);
+      setMergeTargetDiskDoc(null);
       void refreshFiles();
     } catch (err) {
       if (err instanceof SaveConflictError) {
@@ -294,7 +298,7 @@ export const App: React.FC = () => {
     } finally {
       setSaving(false);
     }
-  }, [activeDoc, content, savedContent, externalDiskDoc, refreshFiles, showToast]);
+  }, [activeDoc, content, savedContent, activeConflictTotal, externalDiskDoc, refreshFiles, showToast]);
 
   const handleOpenMerge = useCallback(async () => {
     if (!activeDoc || !externalDiskDoc) return;
@@ -305,7 +309,28 @@ export const App: React.FC = () => {
         ours: content,
         theirs: externalDiskDoc.content,
       });
-      setMergeResult(res);
+      setPreMergeContent(content);
+      setMergeTargetDiskDoc(externalDiskDoc);
+      setExternalDiskDoc(null);
+      editorRef.current?.replaceAllContent(res.inlineContent);
+      setContent(res.inlineContent);
+      requestAnimationFrame(() => {
+        editorRef.current?.scrollToConflict("first");
+      });
+      const total = res.conflictCount + res.cleanIncomingCount;
+      if (total === 0) {
+        setActiveDoc(externalDiskDoc);
+        setSavedContent(externalDiskDoc.content);
+        setPreMergeContent(null);
+        setMergeTargetDiskDoc(null);
+        showToast("Already identical to disk");
+      } else {
+        showToast(
+          res.conflictCount > 0
+            ? `Opened inline merge: ${res.conflictCount} conflict(s), ${res.cleanIncomingCount} incoming`
+            : `Opened inline merge: ${res.cleanIncomingCount} incoming change(s) to review`
+        );
+      }
     } catch (err) {
       showToast(`Merge failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -313,19 +338,33 @@ export const App: React.FC = () => {
     }
   }, [activeDoc, externalDiskDoc, savedContent, content, showToast]);
 
-  const handleApplyMerged = useCallback(
-    (resolvedContent: string) => {
-      if (!externalDiskDoc) return;
-      editorRef.current?.replaceAllContent(resolvedContent);
-      setActiveDoc(externalDiskDoc);
-      setContent(resolvedContent);
-      // Rebase expected disk state to externalDiskDoc so saving now writes the merged version cleanly
-      setSavedContent(externalDiskDoc.content);
-      setExternalDiskDoc(null);
-      setMergeResult(null);
-      showToast("Applied merged changes (Ctrl+Z to undo, Save to write)");
+  const handleCancelMerge = useCallback(() => {
+    if (preMergeContent === null) return;
+    editorRef.current?.replaceAllContent(preMergeContent);
+    setContent(preMergeContent);
+    if (mergeTargetDiskDoc) {
+      setExternalDiskDoc(mergeTargetDiskDoc);
+    }
+    setPreMergeContent(null);
+    setMergeTargetDiskDoc(null);
+    showToast("Cancelled inline merge");
+  }, [preMergeContent, mergeTargetDiskDoc, showToast]);
+
+  const handleConflictCountChange = useCallback(
+    (counts: { total: number; conflicts: number; incoming: number }) => {
+      setActiveConflictTotal((prev) => {
+        if (prev > 0 && counts.total === 0 && mergeTargetDiskDoc) {
+          // User finished resolving every inline block — rebase expected disk snapshot so Save succeeds cleanly
+          setActiveDoc(mergeTargetDiskDoc);
+          setSavedContent(mergeTargetDiskDoc.content);
+          setPreMergeContent(null);
+          setMergeTargetDiskDoc(null);
+          showToast("All merge changes resolved — press Save when ready");
+        }
+        return counts.total;
+      });
     },
-    [externalDiskDoc, showToast]
+    [mergeTargetDiskDoc, showToast]
   );
 
   const handleReloadExternal = useCallback(() => {
@@ -335,27 +374,28 @@ export const App: React.FC = () => {
     setContent(externalDiskDoc.content);
     setSavedContent(externalDiskDoc.content);
     setExternalDiskDoc(null);
-    setMergeResult(null);
+    setPreMergeContent(null);
+    setMergeTargetDiskDoc(null);
     showToast(`Reloaded ${externalDiskDoc.path} from disk (Ctrl+Z to undo)`);
   }, [externalDiskDoc, showToast]);
 
   const handleKeepMineExternal = useCallback(() => {
     if (!externalDiskDoc) return;
-    // Rebase expectedBaseContent to current disk content so user's next Save overwrites cleanly
     setSavedContent(externalDiskDoc.content);
     setExternalDiskDoc(null);
-    setMergeResult(null);
+    setPreMergeContent(null);
+    setMergeTargetDiskDoc(null);
     showToast("Kept your editor buffer — click Save to overwrite disk");
   }, [externalDiskDoc, showToast]);
 
-  // Debounced auto-save when enabled (paused whenever an external disk conflict is pending)
+  // Debounced auto-save when enabled (paused whenever an external conflict or inline merge is active)
   useEffect(() => {
-    if (!autoSave || !dirty || externalDiskDoc) return;
+    if (!autoSave || !dirty || externalDiskDoc || activeConflictTotal > 0) return;
     const t = setTimeout(() => {
       void handleSave();
     }, 550);
     return () => clearTimeout(t);
-  }, [autoSave, dirty, externalDiskDoc, content, handleSave]);
+  }, [autoSave, dirty, externalDiskDoc, activeConflictTotal, content, handleSave]);
 
   // Debounced grammar check
   const runGrammarCheck = useCallback(
@@ -381,12 +421,15 @@ export const App: React.FC = () => {
   );
 
   useEffect(() => {
-    if (!activeDoc) return;
+    if (!activeDoc || activeConflictTotal > 0) {
+      if (activeConflictTotal > 0) setLints([]);
+      return;
+    }
     const t = setTimeout(() => {
       void runGrammarCheck(content, activeDoc.path);
     }, 450);
     return () => clearTimeout(t);
-  }, [content, activeDoc?.path, runGrammarCheck]);
+  }, [content, activeDoc?.path, activeConflictTotal, runGrammarCheck]);
 
   const handleWrapLines = async () => {
     setWrapping(true);
@@ -591,9 +634,12 @@ export const App: React.FC = () => {
             onRedoPastedImage={handleRedoPastedImage}
             hasExternalChange={externalDiskDoc !== null}
             mergingExternal={mergingExternal}
+            canCancelMerge={preMergeContent !== null}
             onMergeExternal={() => void handleOpenMerge()}
             onReloadExternal={handleReloadExternal}
             onKeepMineExternal={handleKeepMineExternal}
+            onCancelMerge={handleCancelMerge}
+            onConflictCountChange={handleConflictCountChange}
           />
 
           <div
@@ -705,16 +751,6 @@ export const App: React.FC = () => {
 
       {showWorkflow && (
         <WorkflowModal onClose={() => setShowWorkflow(false)} onToast={showToast} />
-      )}
-
-      {mergeResult && activeDoc && (
-        <MergeModal
-          filePath={activeDoc.path}
-          mergeResult={mergeResult}
-          onApply={handleApplyMerged}
-          onInsertMarkers={handleApplyMerged}
-          onClose={() => setMergeResult(null)}
-        />
       )}
 
       {toast && <div className="toast">{toast}</div>}

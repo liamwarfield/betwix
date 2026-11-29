@@ -272,7 +272,7 @@ in a story is a good example of this.
     }
   });
 
-  test("threeWayMergeText auto-merges non-overlapping edits and structures conflicts", async () => {
+  test("threeWayMergeText produces inline VS Code blocks for incoming changes and conflicts", async () => {
     const base = [
       "= Intro",
       "",
@@ -290,11 +290,16 @@ in a story is a good example of this.
     const clean = await threeWayMergeText({ base, ours, theirs });
     expect(clean.hasConflicts).toBe(false);
     expect(clean.conflictCount).toBe(0);
-    expect(clean.mergedContent).toContain("First paragraph edited by Liam.");
-    expect(clean.mergedContent).toContain("Second paragraph updated by an agent.");
-    expect(clean.diskDiff).toContain("+Second paragraph updated by an agent.");
+    expect(clean.cleanIncomingCount).toBe(1);
+    // Liam's own edit stays cleanly in place without markers
+    expect(clean.inlineContent).toContain("First paragraph edited by Liam.");
+    // Agent's incoming change is wrapped in VS Code-style inline Incoming markers
+    expect(clean.inlineContent).toContain("<<<<<<< Current (Yours)\nSecond paragraph here.\n=======\nSecond paragraph updated by an agent.\n>>>>>>> Incoming (Disk)");
+    // Auto-merged output cleanly combines both
+    expect(clean.autoMergedContent).toContain("First paragraph edited by Liam.");
+    expect(clean.autoMergedContent).toContain("Second paragraph updated by an agent.");
 
-    // Overlapping edit on the exact same line -> structured conflict hunk
+    // Overlapping edit on the exact same line -> Conflict block
     const theirsConflict = base.replace(
       "First paragraph written by Liam.",
       "First paragraph changed on disk."
@@ -302,12 +307,8 @@ in a story is a good example of this.
     const conflict = await threeWayMergeText({ base, ours, theirs: theirsConflict });
     expect(conflict.hasConflicts).toBe(true);
     expect(conflict.conflictCount).toBe(1);
-    const hunk = conflict.hunks.find((h) => h.kind === "conflict");
-    expect(hunk).toBeDefined();
-    if (hunk && hunk.kind === "conflict") {
-      expect(hunk.ours).toBe("First paragraph edited by Liam.");
-      expect(hunk.theirs).toBe("First paragraph changed on disk.");
-      expect(hunk.base).toBe("First paragraph written by Liam.");
-    }
+    expect(conflict.inlineContent).toContain(
+      "<<<<<<< Current Change (Conflict)\nFirst paragraph edited by Liam.\n=======\nFirst paragraph changed on disk.\n>>>>>>> Incoming Change (Conflict)"
+    );
   });
 });

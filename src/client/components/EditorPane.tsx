@@ -11,16 +11,34 @@ import {
 import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from "@codemirror/commands";
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { setDiagnostics, type Diagnostic } from "@codemirror/lint";
-import { AlertTriangle, Eye, EyeOff, GitMerge, RefreshCw, Save, WrapText } from "lucide-react";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  EyeOff,
+  GitMerge,
+  RefreshCw,
+  Save,
+  Undo2,
+  WrapText,
+} from "lucide-react";
 import type { BlogDocument, GrammarLint } from "../../shared/types";
 import { setTypstDraftFlag } from "../../shared/typstMeta";
 import { betwixHighlightStyle, typstLanguage } from "../typstLanguage";
+import {
+  mergeConflictDecorations,
+  parseConflictBlocks,
+  resolveAllConflictBlocks,
+} from "../mergeDecorations";
 
 export interface EditorHandle {
   scrollToRange: (from: number, to: number) => void;
   applyReplacement: (from: number, to: number, insert: string) => void;
   insertAtCursor: (text: string) => void;
   replaceAllContent: (nextContent: string) => void;
+  scrollToConflict: (dir: "first" | "next" | "prev") => void;
+  resolveAllConflicts: (mode: "incoming" | "current" | "clean_incoming") => void;
 }
 
 interface EditorPaneProps {
@@ -46,9 +64,12 @@ interface EditorPaneProps {
   onRedoPastedImage: (file: File, localPath: string) => Promise<void>;
   hasExternalChange: boolean;
   mergingExternal: boolean;
+  canCancelMerge: boolean;
   onMergeExternal: () => void;
   onReloadExternal: () => void;
   onKeepMineExternal: () => void;
+  onCancelMerge: () => void;
+  onConflictCountChange: (counts: { total: number; conflicts: number; incoming: number }) => void;
 }
 
 const SNIPPETS: Array<{ label: string; insert: string }> = [
@@ -99,12 +120,20 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       onRedoPastedImage,
       hasExternalChange,
       mergingExternal,
+      canCancelMerge,
       onMergeExternal,
       onReloadExternal,
       onKeepMineExternal,
+      onCancelMerge,
+      onConflictCountChange,
     },
     ref
   ) => {
+    const [conflictCounts, setConflictCounts] = React.useState({
+      total: 0,
+      conflicts: 0,
+      incoming: 0,
+    });
     const hostRef = useRef<HTMLDivElement | null>(null);
     const viewRef = useRef<EditorView | null>(null);
     const onChangeRef = useRef(onChange);
@@ -115,6 +144,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
     const onPasteImageRef = useRef(onPasteImage);
     const onUndoPastedImageRef = useRef(onUndoPastedImage);
     const onRedoPastedImageRef = useRef(onRedoPastedImage);
+    const onConflictCountChangeRef = useRef(onConflictCountChange);
     const pastedImagesRef = useRef<
       Map<string, { localPath: string; typstPath: string; file: File; deleted: boolean }>
     >(new Map());
@@ -128,6 +158,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
     onPasteImageRef.current = onPasteImage;
     onUndoPastedImageRef.current = onUndoPastedImage;
     onRedoPastedImageRef.current = onRedoPastedImage;
+    onConflictCountChangeRef.current = onConflictCountChange;
 
     // Mount CodeMirror once
     useEffect(() => {
@@ -224,10 +255,25 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           EditorView.contentAttributes.of({ class: "cm-80col-guide" }),
           typstLanguage,
           betwixHighlightStyle,
+          mergeConflictDecorations,
           imageEventHandlers,
           saveKeymap,
           keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
           EditorView.updateListener.of((update) => {
+            if (update.docChanged) {
+              const blocks = parseConflictBlocks(update.state.doc);
+              const conflicts = blocks.filter((b) => b.isConflict).length;
+              const incoming = blocks.length - conflicts;
+              const nextCounts = { total: blocks.length, conflicts, incoming };
+              setConflictCounts((prev) =>
+                prev.total === nextCounts.total &&
+                prev.conflicts === nextCounts.conflicts &&
+                prev.incoming === nextCounts.incoming
+                  ? prev
+                  : nextCounts
+              );
+              onConflictCountChangeRef.current(nextCounts);
+            }
             if (update.docChanged && !suppressChangeRef.current) {
               const nextText = update.state.doc.toString();
               onChangeRef.current(nextText);
@@ -403,6 +449,30 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           view.scrollDOM.scrollTop = scrollTop;
         });
       },
+      scrollToConflict(dir: "first" | "next" | "prev") {
+        const view = viewRef.current;
+        if (!view) return;
+        const blocks = parseConflictBlocks(view.state.doc);
+        if (blocks.length === 0) return;
+        const curPos = view.state.selection.main.head;
+        let target = blocks[0];
+        if (dir === "next") {
+          target = blocks.find((b) => b.from > curPos) ?? blocks[0];
+        } else if (dir === "prev") {
+          const earlier = blocks.filter((b) => b.from < curPos);
+          target = earlier.length > 0 ? earlier[earlier.length - 1] : blocks[blocks.length - 1];
+        }
+        view.dispatch({
+          selection: { anchor: target.from },
+          effects: EditorView.scrollIntoView(target.from, { y: "center" }),
+        });
+        view.focus();
+      },
+      resolveAllConflicts(mode: "incoming" | "current" | "clean_incoming") {
+        const view = viewRef.current;
+        if (!view) return;
+        resolveAllConflictBlocks(view, mode);
+      },
     }));
 
     const isTypstContent = Boolean(doc?.path.startsWith("content/") && doc.path.endsWith(".typ"));
@@ -541,6 +611,103 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
               >
                 Keep Mine
               </button>
+            </div>
+          </div>
+        )}
+
+        {conflictCounts.total > 0 && (
+          <div className="merge-toolbar">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <GitMerge size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
+              <span style={{ fontWeight: 600 }}>
+                {conflictCounts.conflicts > 0 && (
+                  <span style={{ color: "var(--amber)" }}>
+                    {conflictCounts.conflicts} conflict{conflictCounts.conflicts === 1 ? "" : "s"}
+                  </span>
+                )}
+                {conflictCounts.conflicts > 0 && conflictCounts.incoming > 0 && " · "}
+                {conflictCounts.incoming > 0 && (
+                  <span style={{ color: "#60a5fa" }}>
+                    {conflictCounts.incoming} incoming change
+                    {conflictCounts.incoming === 1 ? "" : "s"}
+                  </span>
+                )}
+              </span>
+              <div style={{ display: "flex", gap: 2 }}>
+                <button
+                  className="btn btn-sm btn-icon btn-ghost"
+                  title="Previous change"
+                  onClick={() => {
+                    const view = viewRef.current;
+                    if (!view) return;
+                    const blocks = parseConflictBlocks(view.state.doc);
+                    if (blocks.length === 0) return;
+                    const cur = view.state.selection.main.head;
+                    const earlier = blocks.filter((b) => b.from < cur);
+                    const target = earlier.length > 0 ? earlier[earlier.length - 1] : blocks[blocks.length - 1];
+                    view.dispatch({
+                      selection: { anchor: target.from },
+                      effects: EditorView.scrollIntoView(target.from, { y: "center" }),
+                    });
+                    view.focus();
+                  }}
+                >
+                  <ChevronUp size={14} />
+                </button>
+                <button
+                  className="btn btn-sm btn-icon btn-ghost"
+                  title="Next change"
+                  onClick={() => {
+                    const view = viewRef.current;
+                    if (!view) return;
+                    const blocks = parseConflictBlocks(view.state.doc);
+                    if (blocks.length === 0) return;
+                    const cur = view.state.selection.main.head;
+                    const target = blocks.find((b) => b.from > cur) ?? blocks[0];
+                    view.dispatch({
+                      selection: { anchor: target.from },
+                      effects: EditorView.scrollIntoView(target.from, { y: "center" }),
+                    });
+                    view.focus();
+                  }}
+                >
+                  <ChevronDown size={14} />
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              {conflictCounts.incoming > 0 && conflictCounts.conflicts > 0 && (
+                <button
+                  className="btn btn-sm"
+                  onClick={() => viewRef.current && resolveAllConflictBlocks(viewRef.current, "clean_incoming")}
+                  title="Auto-accept all non-conflicting incoming disk changes"
+                >
+                  Accept Clean ({conflictCounts.incoming})
+                </button>
+              )}
+              <button
+                className="btn btn-sm btn-merge-incoming"
+                onClick={() => viewRef.current && resolveAllConflictBlocks(viewRef.current, "incoming")}
+              >
+                Accept All Incoming
+              </button>
+              <button
+                className="btn btn-sm btn-merge-current"
+                onClick={() => viewRef.current && resolveAllConflictBlocks(viewRef.current, "current")}
+              >
+                Accept All Current
+              </button>
+              {canCancelMerge && (
+                <button
+                  className="btn btn-sm btn-ghost"
+                  onClick={onCancelMerge}
+                  title="Discard merge view and return to your pre-merge edits"
+                >
+                  <Undo2 size={12} />
+                  Cancel
+                </button>
+              )}
             </div>
           </div>
         )}
