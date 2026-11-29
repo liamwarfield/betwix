@@ -499,6 +499,139 @@ button {
   border-left-color: var(--accent);
 }
 
+/* Dark-themed Find & Replace panel (@codemirror/search) */
+.editor-host .cm-panels {
+  background: var(--bg-1) !important;
+  color: var(--ink) !important;
+  z-index: 20 !important;
+}
+
+.editor-host .cm-panels.cm-panels-top {
+  border-bottom: 1px solid var(--border-strong) !important;
+}
+
+.editor-host .cm-panels.cm-panels-bottom {
+  border-top: 1px solid var(--border-strong) !important;
+}
+
+.editor-host .cm-panel.cm-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 8px 34px 8px 12px !important;
+  font-family: var(--font-sans) !important;
+  font-size: 12px !important;
+  background: var(--bg-1) !important;
+  color: var(--ink-2) !important;
+  position: relative;
+}
+
+.editor-host .cm-panel.cm-search br {
+  flex-basis: 100%;
+  height: 0;
+  content: "";
+}
+
+.editor-host .cm-panel.cm-search input.cm-textfield {
+  background: var(--bg-0) !important;
+  color: var(--ink) !important;
+  border: 1px solid var(--border-strong) !important;
+  border-radius: 6px !important;
+  padding: 4px 8px !important;
+  font-family: var(--font-mono) !important;
+  font-size: 12px !important;
+  min-width: 170px;
+  outline: none;
+}
+
+.editor-host .cm-panel.cm-search input.cm-textfield:focus {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.editor-host .cm-panel.cm-search input.cm-textfield::placeholder {
+  color: var(--muted);
+}
+
+.editor-host .cm-panel.cm-search button.cm-button {
+  background: var(--bg-2) !important;
+  background-image: none !important;
+  color: var(--ink) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 6px !important;
+  padding: 4px 9px !important;
+  font-family: var(--font-sans) !important;
+  font-size: 11.5px !important;
+  font-weight: 500;
+  text-transform: capitalize;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.editor-host .cm-panel.cm-search button.cm-button:hover {
+  background: var(--bg-3) !important;
+  border-color: var(--border-strong) !important;
+}
+
+.editor-host .cm-panel.cm-search label {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--ink-2);
+  font-size: 11.5px !important;
+  cursor: pointer;
+  user-select: none;
+  margin: 0 !important;
+}
+
+.editor-host .cm-panel.cm-search label:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.editor-host .cm-panel.cm-search input[type="checkbox"] {
+  accent-color: var(--accent);
+  margin: 0;
+  cursor: pointer;
+}
+
+.editor-host .cm-panel.cm-search button[name="close"] {
+  position: absolute !important;
+  top: 7px !important;
+  right: 8px !important;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: 5px;
+  color: var(--muted) !important;
+  font-size: 16px !important;
+  line-height: 1;
+  background: transparent !important;
+  border: 0 !important;
+}
+
+.editor-host .cm-panel.cm-search button[name="close"]:hover {
+  background: var(--bg-2) !important;
+  color: var(--ink) !important;
+}
+
+.editor-host .cm-searchMatch {
+  background: rgba(251, 191, 36, 0.24) !important;
+  border-radius: 2px;
+}
+
+.editor-host .cm-searchMatch-selected {
+  background: rgba(76, 149, 240, 0.42) !important;
+  outline: 1px solid rgba(96, 165, 250, 0.85);
+  border-radius: 2px;
+}
+
 /* 80-column guide */
 .cm-80col-guide {
   background-image: linear-gradient(
@@ -897,7 +1030,7 @@ button {
   backdrop-filter: blur(2px);
   display: grid;
   place-items: center;
-  z-index: 100;
+  z-index: 500;
   padding: 20px;
 }
 
@@ -1014,7 +1147,7 @@ button {
   border-radius: 8px;
   font-size: 12.5px;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
-  z-index: 200;
+  z-index: 600;
 }
 
 .external-change-banner {

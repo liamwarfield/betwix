@@ -9,7 +9,7 @@ import {
   lineNumbers,
 } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from "@codemirror/commands";
-import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
+import { search, searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { setDiagnostics, type Diagnostic } from "@codemirror/lint";
 import {
   AlertTriangle,
@@ -250,6 +250,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           highlightActiveLine(),
           drawSelection(),
           history(),
+          search({ top: true }),
           highlightSelectionMatches(),
           EditorView.lineWrapping,
           EditorView.contentAttributes.of({ class: "cm-80col-guide" }),
