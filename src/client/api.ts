@@ -159,6 +159,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ message, push }),
     }),
+  pushBlog: () => req<CommandResult>("/api/workflow/push", { method: "POST" }),
   buildBlog: (baseUrl?: string) =>
     req<CommandResult>("/api/workflow/build", {
       method: "POST",

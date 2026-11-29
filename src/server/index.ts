@@ -41,6 +41,7 @@ import { TwylaManager } from "./twyla";
 import {
   commitAndPushBlog,
   getGitStatus,
+  pushBlog,
   runBlogDeploy,
   runTwylaBuild,
 } from "./workflow";
@@ -300,6 +301,9 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
     if (pathname === "/api/workflow/commit" && method === "POST") {
       const body = await readJsonBody<{ message: string; push?: boolean }>(req);
       return json(await commitAndPushBlog(cfg, body));
+    }
+    if (pathname === "/api/workflow/push" && method === "POST") {
+      return json(await pushBlog(cfg));
     }
     if (pathname === "/api/workflow/build" && method === "POST") {
       const body = await readJsonBody<{ baseUrl?: string }>(req).catch(() => ({ baseUrl: undefined }));

@@ -1,40 +1,92 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { CommandResult, GitFileChange, GitStatusResponse } from "../shared/types";
 import type { InternalConfig } from "./config";
 import { splitShellCommand } from "./r2";
 
+interface ExecOptions {
+  extraEnv?: Record<string, string>;
+  timeoutMs?: number;
+}
+
+const NON_INTERACTIVE_GIT_ENV: Record<string, string> = {
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes -o ConnectTimeout=15",
+  SSH_ASKPASS_REQUIRE: "never",
+};
+
 async function execCmd(
   cmd: string[],
   cwd: string,
-  extraEnv?: Record<string, string>
+  opts?: ExecOptions
 ): Promise<CommandResult> {
   const start = performance.now();
+  const timeoutMs = opts?.timeoutMs ?? 60_000;
   const proc = Bun.spawn(cmd, {
     cwd,
-    env: { ...process.env, ...extraEnv },
+    env: { ...process.env, ...opts?.extraEnv },
+    stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
   });
-  const [stdout, stderr] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-  ]);
-  const exitCode = await proc.exited;
-  return {
-    ok: exitCode === 0,
-    exitCode,
-    stdout,
-    stderr,
-    durationMs: Math.round(performance.now() - start),
-  };
+
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill();
+    } catch {
+      // ignore
+    }
+  }, timeoutMs);
+
+  try {
+    const [stdout, stderr] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    const exitCode = await proc.exited;
+    const timeoutNote = timedOut
+      ? `\nCommand timed out after ${Math.round(timeoutMs / 1000)}s.`
+      : "";
+    return {
+      ok: !timedOut && exitCode === 0,
+      exitCode: timedOut ? 124 : exitCode,
+      stdout,
+      stderr: `${stderr}${timeoutNote}`.trim(),
+      durationMs: Math.round(performance.now() - start),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function addSshFailureHint(stderr: string): string {
+  if (/permission denied \(publickey\)|could not read from remote repository|passphrase|agent refused|host key verification failed/i.test(stderr)) {
+    return `${stderr}\n\nHint: Git SSH authentication failed. If your SSH key is passphrase-protected, unlock it in ssh-agent first (e.g. run \`ssh-add\` in a terminal) and retry Push.`;
+  }
+  return stderr;
 }
 
 export async function getGitStatus(cfg: InternalConfig): Promise<GitStatusResponse> {
   const [branchRes, statusRes, diffRes, logRes] = await Promise.all([
-    execCmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cfg.blogRoot),
-    execCmd(["git", "status", "--porcelain=v1", "-b"], cfg.blogRoot),
-    execCmd(["git", "diff", "--stat", "-p", "--no-color"], cfg.blogRoot),
-    execCmd(["git", "log", "-n", "8", "--pretty=format:%h\t%s\t%cr"], cfg.blogRoot),
+    execCmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cfg.blogRoot, {
+      extraEnv: NON_INTERACTIVE_GIT_ENV,
+    }),
+    execCmd(["git", "status", "--porcelain=v1", "-b"], cfg.blogRoot, {
+      extraEnv: NON_INTERACTIVE_GIT_ENV,
+    }),
+    execCmd(["git", "diff", "--stat", "-p", "--no-color"], cfg.blogRoot, {
+      extraEnv: NON_INTERACTIVE_GIT_ENV,
+    }),
+    execCmd(["git", "log", "-n", "8", "--pretty=format:%h\t%s\t%cr"], cfg.blogRoot, {
+      extraEnv: NON_INTERACTIVE_GIT_ENV,
+    }),
   ]);
+
+  if (!statusRes.ok) {
+    throw new Error(statusRes.stderr || `git status failed (exit ${statusRes.exitCode})`);
+  }
 
   const branch = branchRes.stdout.trim() || "main";
   let ahead = 0;
@@ -74,6 +126,20 @@ export async function getGitStatus(cfg: InternalConfig): Promise<GitStatusRespon
   };
 }
 
+export async function pushBlog(cfg: InternalConfig): Promise<CommandResult> {
+  const push = await execCmd(["git", "push"], cfg.blogRoot, {
+    extraEnv: NON_INTERACTIVE_GIT_ENV,
+    timeoutMs: 45_000,
+  });
+  if (!push.ok) {
+    return {
+      ...push,
+      stderr: addSshFailureHint(push.stderr || push.stdout || "git push failed"),
+    };
+  }
+  return push;
+}
+
 export async function commitAndPushBlog(
   cfg: InternalConfig,
   opts: { message: string; push?: boolean }
@@ -88,19 +154,30 @@ export async function commitAndPushBlog(
       durationMs: 0,
     };
   }
-  const add = await execCmd(["git", "add", "-A"], cfg.blogRoot);
+  const add = await execCmd(["git", "add", "-A"], cfg.blogRoot, {
+    extraEnv: NON_INTERACTIVE_GIT_ENV,
+  });
   if (!add.ok) return add;
 
-  const commit = await execCmd(["git", "commit", "-m", msg], cfg.blogRoot);
+  const commit = await execCmd(["git", "commit", "-m", msg], cfg.blogRoot, {
+    extraEnv: NON_INTERACTIVE_GIT_ENV,
+  });
   if (!commit.ok) return commit;
 
   if (opts.push) {
-    const push = await execCmd(["git", "push"], cfg.blogRoot);
+    const push = await pushBlog(cfg);
     return {
       ok: push.ok,
       exitCode: push.exitCode,
       stdout: [commit.stdout, push.stdout].filter(Boolean).join("\n"),
-      stderr: [commit.stderr, push.stderr].filter(Boolean).join("\n"),
+      stderr: [
+        commit.stderr,
+        push.ok
+          ? push.stderr
+          : `Commit succeeded locally, but git push failed:\n${push.stderr}`,
+      ]
+        .filter(Boolean)
+        .join("\n"),
       durationMs: add.durationMs + commit.durationMs + push.durationMs,
     };
   }
@@ -116,16 +193,53 @@ export async function runTwylaBuild(
   if (baseUrl) {
     args.push("--base-url", baseUrl);
   }
-  return execCmd(args, cfg.blogRoot);
+  return execCmd(args, cfg.blogRoot, { timeoutMs: 60_000 });
 }
 
 export type DeployTarget = "staging" | "production";
+
+/**
+ * Guard against accidentally deploying the staging worker with the production
+ * custom domain attached (which both disables workers.dev and hijacks prod).
+ */
+function checkStagingWranglerSafety(blogRoot: string): string | null {
+  const wranglerPath = path.join(blogRoot, "wrangler.jsonc");
+  if (!fs.existsSync(wranglerPath)) return null;
+  try {
+    const raw = fs.readFileSync(wranglerPath, "utf8");
+    const envIdx = raw.indexOf('"env"');
+    const topLevel = envIdx === -1 ? raw : raw.slice(0, envIdx);
+    if (/"routes"\s*:\s*\[[\s\S]*?blog\.lwarfield\.dev/.test(topLevel)) {
+      return (
+        'Refusing staging deploy: top-level wrangler.jsonc still binds "blog.lwarfield.dev" in "routes", ' +
+        'which disables workers.dev ("There is nothing here yet") and overrides production. ' +
+        'Remove top-level "routes" and set "workers_dev": true in wrangler.jsonc.'
+      );
+    }
+  } catch {
+    // ignore parse failure
+  }
+  return null;
+}
 
 export async function runBlogDeploy(
   cfg: InternalConfig,
   target: DeployTarget = "production"
 ): Promise<CommandResult> {
   const isProd = target === "production";
+  if (!isProd) {
+    const safetyErr = checkStagingWranglerSafety(cfg.blogRoot);
+    if (safetyErr) {
+      return {
+        ok: false,
+        exitCode: 1,
+        stdout: "",
+        stderr: safetyErr,
+        durationMs: 0,
+      };
+    }
+  }
+
   const baseUrl = isProd
     ? "https://blog.lwarfield.dev"
     : "https://round-rice-d424.liam-warfield.workers.dev";
@@ -139,9 +253,11 @@ export async function runBlogDeploy(
   const wranglerParts = splitShellCommand(cfg.wranglerCmd);
   const deployArgs = isProd
     ? [...wranglerParts, "deploy", "--env", "production"]
-    : [...wranglerParts, "deploy"];
-  const deploy = await execCmd(deployArgs, cfg.blogRoot);
-  const label = isProd ? "wrangler deploy --env production" : "wrangler deploy (staging: round-rice-d424)";
+    : [...wranglerParts, "deploy", "--env="];
+  const deploy = await execCmd(deployArgs, cfg.blogRoot, { timeoutMs: 120_000 });
+  const label = isProd
+    ? "wrangler deploy --env production"
+    : 'wrangler deploy --env="" (staging: round-rice-d424)';
   return {
     ok: deploy.ok,
     exitCode: deploy.exitCode,
