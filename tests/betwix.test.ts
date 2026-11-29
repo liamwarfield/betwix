@@ -16,6 +16,7 @@ import {
   saveLocalImageAsset,
 } from "../src/server/blog";
 import { reflowTypstProse } from "../src/shared/typstWrap";
+import { threeWayMergeText } from "../src/server/merge";
 import { checkTypstGrammar } from "../src/server/grammar";
 import { buildMediaInventory } from "../src/server/media";
 
@@ -268,6 +269,45 @@ in a story is a good example of this.
       ).toThrow();
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("threeWayMergeText auto-merges non-overlapping edits and structures conflicts", async () => {
+    const base = [
+      "= Intro",
+      "",
+      "First paragraph written by Liam.",
+      "",
+      "== Details",
+      "",
+      "Second paragraph here.",
+      "",
+    ].join("\n");
+
+    const ours = base.replace("First paragraph written by Liam.", "First paragraph edited by Liam.");
+    const theirs = base.replace("Second paragraph here.", "Second paragraph updated by an agent.");
+
+    const clean = await threeWayMergeText({ base, ours, theirs });
+    expect(clean.hasConflicts).toBe(false);
+    expect(clean.conflictCount).toBe(0);
+    expect(clean.mergedContent).toContain("First paragraph edited by Liam.");
+    expect(clean.mergedContent).toContain("Second paragraph updated by an agent.");
+    expect(clean.diskDiff).toContain("+Second paragraph updated by an agent.");
+
+    // Overlapping edit on the exact same line -> structured conflict hunk
+    const theirsConflict = base.replace(
+      "First paragraph written by Liam.",
+      "First paragraph changed on disk."
+    );
+    const conflict = await threeWayMergeText({ base, ours, theirs: theirsConflict });
+    expect(conflict.hasConflicts).toBe(true);
+    expect(conflict.conflictCount).toBe(1);
+    const hunk = conflict.hunks.find((h) => h.kind === "conflict");
+    expect(hunk).toBeDefined();
+    if (hunk && hunk.kind === "conflict") {
+      expect(hunk.ours).toBe("First paragraph edited by Liam.");
+      expect(hunk.theirs).toBe("First paragraph changed on disk.");
+      expect(hunk.base).toBe("First paragraph written by Liam.");
     }
   });
 });

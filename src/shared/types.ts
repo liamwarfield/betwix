@@ -187,3 +187,27 @@ export interface CommandResult {
   stderr: string;
   durationMs: number;
 }
+
+export type MergeHunk =
+  | { kind: "common"; text: string }
+  | {
+      kind: "conflict";
+      id: number;
+      ours: string;
+      base: string;
+      theirs: string;
+    };
+
+export interface ThreeWayMergeResult {
+  hasConflicts: boolean;
+  conflictCount: number;
+  mergedContent: string;
+  hunks: MergeHunk[];
+  diskDiff: string;
+}
+
+export interface FileWatchEvent {
+  type: "file_changed" | "files_list_changed";
+  path?: string;
+  mtimeMs?: number;
+}

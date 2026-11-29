@@ -7,8 +7,18 @@ import type {
   GrammarCheckResponse,
   MediaInventory,
   PublicConfig,
+  ThreeWayMergeResult,
   TwylaStatus,
 } from "../shared/types";
+
+export class SaveConflictError extends Error {
+  disk: BlogDocument;
+  constructor(message: string, disk: BlogDocument) {
+    super(message);
+    this.name = "SaveConflictError";
+    this.disk = disk;
+  }
+}
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -33,10 +43,35 @@ export const api = {
   listFiles: () => req<{ files: BlogFileSummary[] }>("/api/files"),
   readFile: (path: string) =>
     req<BlogDocument>(`/api/file?path=${encodeURIComponent(path)}`),
-  saveFile: (path: string, content: string) =>
-    req<BlogDocument>("/api/file", {
+  saveFile: async (
+    path: string,
+    content: string,
+    opts?: { expectedBaseContent?: string; force?: boolean }
+  ): Promise<BlogDocument> => {
+    const res = await fetch("/api/file", {
       method: "PUT",
-      body: JSON.stringify({ path, content }),
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        path,
+        content,
+        expectedBaseContent: opts?.expectedBaseContent,
+        force: opts?.force,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409 && (data as { conflict?: boolean; disk?: BlogDocument }).conflict) {
+      const payload = data as { error?: string; disk: BlogDocument };
+      throw new SaveConflictError(payload.error || "File modified on disk", payload.disk);
+    }
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || `Save failed (${res.status})`);
+    }
+    return data as BlogDocument;
+  },
+  mergeFile: (payload: { base: string; ours: string; theirs: string }) =>
+    req<ThreeWayMergeResult>("/api/file/merge", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
   createPage: (payload: {
     slug: string;

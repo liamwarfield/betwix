@@ -11,7 +11,7 @@ import {
 import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from "@codemirror/commands";
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { setDiagnostics, type Diagnostic } from "@codemirror/lint";
-import { Save, WrapText, Eye, EyeOff } from "lucide-react";
+import { AlertTriangle, Eye, EyeOff, GitMerge, RefreshCw, Save, WrapText } from "lucide-react";
 import type { BlogDocument, GrammarLint } from "../../shared/types";
 import { setTypstDraftFlag } from "../../shared/typstMeta";
 import { betwixHighlightStyle, typstLanguage } from "../typstLanguage";
@@ -44,6 +44,11 @@ interface EditorPaneProps {
   ) => Promise<{ localPath: string; typstPath: string; typstSnippet: string } | null>;
   onUndoPastedImage: (localPath: string) => Promise<void>;
   onRedoPastedImage: (file: File, localPath: string) => Promise<void>;
+  hasExternalChange: boolean;
+  mergingExternal: boolean;
+  onMergeExternal: () => void;
+  onReloadExternal: () => void;
+  onKeepMineExternal: () => void;
 }
 
 const SNIPPETS: Array<{ label: string; insert: string }> = [
@@ -92,6 +97,11 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       onPasteImage,
       onUndoPastedImage,
       onRedoPastedImage,
+      hasExternalChange,
+      mergingExternal,
+      onMergeExternal,
+      onReloadExternal,
+      onKeepMineExternal,
     },
     ref
   ) => {
@@ -382,8 +392,15 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
         if (!view) return;
         const current = view.state.doc.toString();
         if (current === nextContent) return;
+        const scrollTop = view.scrollDOM.scrollTop;
+        const selAnchor = Math.min(view.state.selection.main.anchor, nextContent.length);
         view.dispatch({
           changes: { from: 0, to: current.length, insert: nextContent },
+          selection: { anchor: selAnchor },
+          annotations: isolateHistory.of("full"),
+        });
+        requestAnimationFrame(() => {
+          view.scrollDOM.scrollTop = scrollTop;
         });
       },
     }));
@@ -492,6 +509,39 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
                 {s.label}
               </button>
             ))}
+          </div>
+        )}
+
+        {hasExternalChange && (
+          <div className="external-change-banner">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+              <span>
+                <strong>Changed on disk</strong> — another tool or agent modified this file while
+                you have unsaved edits.
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              <button
+                className="btn btn-sm btn-primary"
+                onClick={onMergeExternal}
+                disabled={mergingExternal}
+              >
+                <GitMerge size={12} />
+                {mergingExternal ? "Merging…" : "Merge Changes"}
+              </button>
+              <button className="btn btn-sm" onClick={onReloadExternal}>
+                <RefreshCw size={12} />
+                Reload Disk
+              </button>
+              <button
+                className="btn btn-sm btn-ghost"
+                onClick={onKeepMineExternal}
+                title="Keep your editor buffer and overwrite disk when you click Save"
+              >
+                Keep Mine
+              </button>
+            </div>
           </div>
         )}
 

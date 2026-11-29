@@ -38,6 +38,8 @@ import {
   uploadR2Object,
 } from "./r2";
 import { TwylaManager } from "./twyla";
+import { BlogFileWatcher } from "./watcher";
+import { threeWayMergeText } from "./merge";
 import {
   commitAndPushBlog,
   getGitStatus,
@@ -51,6 +53,7 @@ const DIST_DIR = path.resolve(import.meta.dir, "../../dist");
 const IS_PROD = process.env.BETWIX_PROD === "1";
 
 const twyla = new TwylaManager();
+const fileWatcher = new BlogFileWatcher();
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -88,6 +91,7 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       const next = saveConfig(body);
       if (prev.blogRoot !== next.blogRoot || prev.twylaBin !== next.twylaBin) {
         void twyla.start(next);
+        fileWatcher.start(next.blogRoot);
       }
       clearHeadCache();
       return json(toPublicConfig(next));
@@ -97,17 +101,76 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
     if (pathname === "/api/files" && method === "GET") {
       return json({ files: listBlogFiles(cfg) });
     }
+    if (pathname === "/api/files/events" && method === "GET") {
+      let unsubscribe: (() => void) | null = null;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const enc = new TextEncoder();
+          const send = (data: unknown) => {
+            try {
+              controller.enqueue(enc.encode(`data: ${JSON.stringify(data)}\n\n`));
+            } catch {
+              // closed
+            }
+          };
+          controller.enqueue(enc.encode(": connected\n\n"));
+          unsubscribe = fileWatcher.subscribe(send);
+        },
+        cancel() {
+          if (unsubscribe) unsubscribe();
+        },
+      });
+      return new Response(stream, {
+        headers: {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+        },
+      });
+    }
     if (pathname === "/api/file" && method === "GET") {
       const relPath = url.searchParams.get("path");
       if (!relPath) return errorJson("Missing path parameter", 400);
       return json(readBlogFile(cfg, relPath));
     }
     if (pathname === "/api/file" && method === "PUT") {
-      const body = await readJsonBody<{ path: string; content: string }>(req);
+      const body = await readJsonBody<{
+        path: string;
+        content: string;
+        expectedBaseContent?: string;
+        force?: boolean;
+      }>(req);
       if (!body.path || typeof body.content !== "string") {
         return errorJson("Missing path or content", 400);
       }
+      if (!body.force && typeof body.expectedBaseContent === "string") {
+        const abs = resolveBlogPath(cfg, body.path);
+        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          const diskContent = fs.readFileSync(abs, "utf8");
+          if (diskContent !== body.expectedBaseContent && diskContent !== body.content) {
+            return json(
+              {
+                error: "File was modified on disk since you last loaded or saved it",
+                conflict: true,
+                disk: readBlogFile(cfg, body.path),
+              },
+              409
+            );
+          }
+        }
+      }
       return json(writeBlogFile(cfg, body.path, body.content));
+    }
+    if (pathname === "/api/file/merge" && method === "POST") {
+      const body = await readJsonBody<{ base: string; ours: string; theirs: string }>(req);
+      if (
+        typeof body.base !== "string" ||
+        typeof body.ours !== "string" ||
+        typeof body.theirs !== "string"
+      ) {
+        return errorJson("Missing base, ours, or theirs content", 400);
+      }
+      return json(await threeWayMergeText(body));
     }
     if (pathname === "/api/files/create" && method === "POST") {
       const body = await readJsonBody<{
@@ -362,6 +425,7 @@ function serveProdStatic(pathname: string): Response {
 
 async function main(): Promise<void> {
   const cfg = loadConfig();
+  fileWatcher.start(cfg.blogRoot);
   await twyla.start(cfg);
 
   const server = Bun.serve({
@@ -399,6 +463,7 @@ async function main(): Promise<void> {
   console.log(`Twyla dev server: ${twyla.getOrigin()}`);
 
   const shutdown = async () => {
+    fileWatcher.stop();
     await twyla.stop();
     process.exit(0);
   };
