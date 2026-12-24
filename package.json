@@ -8,7 +8,7 @@
     "dev:server": "bun --watch src/server/index.ts",
     "dev:client": "vite",
     "build": "vite build",
-    "start": "BETWIX_PROD=1 bun run src/server/index.ts",
+    "start": "vite build && BETWIX_PROD=1 bun run src/server/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },
