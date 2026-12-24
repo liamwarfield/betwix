@@ -14,7 +14,7 @@ A local editorial studio for Liam's [Twyla](https://github.com/samsartor/twyla) 
   - **Upload to R2** with immutable cache headers (`public, max-age=31536000, immutable`) and overwrite protection, pre-filled with `<post-slug>/<version>/<subdir>/<file>`.
   - **Remove from R2** (single or batch) via R2 S3 API or `wrangler r2 object delete --remote`, with an explicit confirmation reminding about the 1-year immutable cache header.
   - Works immediately via Wrangler + live Worker `HEAD` checks; add an R2 S3 API token in **Settings** (`~/.config/betwix/config.json`, `chmod 600`) for instant full-bucket `ListObjectsV2` listing and orphan detection.
-- **Blog Workflows** — Create new posts/sections with boilerplate, view git status/diff, commit & push directly to `main`, run `twyla build`, and deploy via `wrangler deploy --env production`.
+- **Blog Workflows** — Create new posts/sections with boilerplate, view git status/diff, commit & push directly to `main`, run `twyla build`, and deploy via `wrangler deploy --env production`. Production deploys also generate `/rss.xml` from the non-draft posts and the favorites page (temporary, until twyla generates feeds itself).
 
 ## Running
 

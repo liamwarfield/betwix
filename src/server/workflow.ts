@@ -3,6 +3,7 @@ import path from "node:path";
 import type { CommandResult, GitFileChange, GitStatusResponse } from "../shared/types";
 import type { InternalConfig } from "./config";
 import { splitShellCommand } from "./r2";
+import { removeStaleRssFeed, writeRssFeed } from "./rss";
 
 interface ExecOptions {
   extraEnv?: Record<string, string>;
@@ -243,6 +244,7 @@ export async function runBlogDeploy(
   const baseUrl = isProd
     ? "https://blog.lwarfield.dev"
     : "https://round-rice-d424.liam-warfield.workers.dev";
+  removeStaleRssFeed(cfg);
   const build = await runTwylaBuild(cfg, baseUrl);
   if (!build.ok) {
     return {
@@ -250,6 +252,7 @@ export async function runBlogDeploy(
       stderr: `twyla build failed before ${target} deploy:\n${build.stderr}`,
     };
   }
+  const rssLog = isProd ? `\n=== rss feed ===\n${writeRssFeed(cfg, baseUrl)}` : "";
   const wranglerParts = splitShellCommand(cfg.wranglerCmd);
   const deployArgs = isProd
     ? [...wranglerParts, "deploy", "--env", "production"]
@@ -261,7 +264,7 @@ export async function runBlogDeploy(
   return {
     ok: deploy.ok,
     exitCode: deploy.exitCode,
-    stdout: `=== twyla build --base-url ${baseUrl} ===\n${build.stdout}\n=== ${label} ===\n${deploy.stdout}`,
+    stdout: `=== twyla build --base-url ${baseUrl} ===\n${build.stdout}${rssLog}\n=== ${label} ===\n${deploy.stdout}`,
     stderr: [build.stderr, deploy.stderr].filter(Boolean).join("\n"),
     durationMs: build.durationMs + deploy.durationMs,
   };

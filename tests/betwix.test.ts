@@ -19,6 +19,7 @@ import { reflowTypstProse } from "../src/shared/typstWrap";
 import { threeWayMergeText } from "../src/server/merge";
 import { checkTypstGrammar } from "../src/server/grammar";
 import { buildMediaInventory } from "../src/server/media";
+import { runBlogDeploy } from "../src/server/workflow";
 
 const cfg = loadConfig();
 const hasBlogRepo = fs.existsSync(path.join(cfg.blogRoot, "content", "main.typ"));
@@ -310,5 +311,116 @@ in a story is a good example of this.
     expect(conflict.inlineContent).toContain(
       "<<<<<<< Current Change (Conflict)\nFirst paragraph edited by Liam.\n=======\nFirst paragraph changed on disk.\n>>>>>>> Incoming Change (Conflict)"
     );
+  });
+});
+
+describe("Temporary RSS feed on deploy", () => {
+  function makeBlog({ twylaScript = "#!/bin/sh\n", favoritesDraft = false } = {}) {
+    const blogRoot = fs.mkdtempSync(path.join(os.tmpdir(), "betwix-rss-"));
+    const write = (rel: string, body: string) => {
+      const abs = path.join(blogRoot, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, body);
+    };
+    const page = (slug: string, args: string, html = "<article></article>") => {
+      write(`content/${slug}.typ`, `#set document(${args})\n`);
+      write(`public/${slug}/index.html`, html);
+    };
+    write("content/main.typ", '#set document(title: "My Blog", description: "Notes")\n');
+    write("content/about/main.typ", '#set document(title: "About", kind: "section")\n');
+    write("content/favorites/main.typ", `#set document(title: "Favorites", kind: "section", draft: ${favoritesDraft})\n`);
+    write("public/favorites/index.html", "<article></article>");
+    page("old", 'title: "Old", date: datetime(year: 2026, month: 8, day: 7), kind: "post"');
+    page(
+      "new",
+      'title: "Q&A <b>", description: "Say \\"hi\\"", date: datetime(year: 2026, month: 11, day: 13), kind: "post", draft: false'
+    );
+    page("wip", 'title: "WIP", kind: "post", draft: true');
+    // Draft state the source parser can't see, only the built page.
+    page("computed", 'title: "Computed", kind: "post", draft: is-draft', '<div class="draft-banner">');
+    write("twyla", twylaScript);
+    fs.chmodSync(path.join(blogRoot, "twyla"), 0o755);
+    return {
+      cfg: { ...cfg, blogRoot, twylaBin: path.join(blogRoot, "twyla"), wranglerCmd: "echo" },
+      feed: path.join(blogRoot, "public/rss.xml"),
+      cleanup: () => fs.rmSync(blogRoot, { recursive: true, force: true }),
+    };
+  }
+
+  test("production feed lists published posts newest-first and never drafts", async () => {
+    const blog = makeBlog();
+    try {
+      const res = await runBlogDeploy(blog.cfg, "production");
+      expect(res.ok).toBe(true);
+      const xml = fs.readFileSync(blog.feed, "utf8");
+      expect([...xml.matchAll(/<guid>(.*?)<\/guid>/g)].map((m) => m[1])).toEqual([
+        "https://blog.lwarfield.dev/favorites/",
+        "https://blog.lwarfield.dev/new/",
+        "https://blog.lwarfield.dev/old/",
+      ]);
+      expect(xml).toContain("<title>My Blog</title>");
+      expect(xml).toContain("<title>Q&amp;A &lt;b&gt;</title>");
+      expect(xml).toContain("<description>Say &quot;hi&quot;</description>");
+      expect(xml).toContain("<pubDate>Fri, 13 Nov 2026 12:00:00 GMT</pubDate>");
+    } finally {
+      blog.cleanup();
+    }
+  });
+
+  test("favorites is dated by its last commit, or its mtime when edited since", async () => {
+    const blog = makeBlog();
+    const file = path.join(blog.cfg.blogRoot, "content/favorites/main.typ");
+    const git = (...args: string[]) =>
+      Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], {
+        cwd: blog.cfg.blogRoot,
+      });
+    const feedAfterDeploy = async () => {
+      expect((await runBlogDeploy(blog.cfg, "production")).ok).toBe(true);
+      return fs.readFileSync(blog.feed, "utf8");
+    };
+    try {
+      git("init");
+      git("add", "content");
+      expect(git("commit", "-m", "x", "--date=2026-12-10T11:00:00-07:00").exitCode).toBe(0);
+      expect(await feedAfterDeploy()).toContain("<pubDate>Thu, 10 Dec 2026 18:00:00 GMT</pubDate>");
+
+      fs.appendFileSync(file, "More!\n");
+      const edited = new Date("2026-12-20T00:00:00Z");
+      fs.utimesSync(file, edited, edited);
+      expect(await feedAfterDeploy()).toContain("<pubDate>Sun, 20 Dec 2026 00:00:00 GMT</pubDate>");
+    } finally {
+      blog.cleanup();
+    }
+  });
+
+  test("extra pages are left out while they are drafts", async () => {
+    const blog = makeBlog({ favoritesDraft: true });
+    try {
+      expect((await runBlogDeploy(blog.cfg, "production")).ok).toBe(true);
+      expect(fs.readFileSync(blog.feed, "utf8")).not.toContain("/favorites/");
+    } finally {
+      blog.cleanup();
+    }
+  });
+
+  test("staging deploys ship no feed, even one left over from production", async () => {
+    const blog = makeBlog();
+    try {
+      fs.writeFileSync(blog.feed, "stale");
+      expect((await runBlogDeploy(blog.cfg, "staging")).ok).toBe(true);
+      expect(fs.existsSync(blog.feed)).toBe(false);
+    } finally {
+      blog.cleanup();
+    }
+  });
+
+  test("defers to a feed generated by twyla itself", async () => {
+    const blog = makeBlog({ twylaScript: "#!/bin/sh\nprintf native > public/rss.xml\n" });
+    try {
+      expect((await runBlogDeploy(blog.cfg, "production")).ok).toBe(true);
+      expect(fs.readFileSync(blog.feed, "utf8")).toBe("native");
+    } finally {
+      blog.cleanup();
+    }
   });
 });
