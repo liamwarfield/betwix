@@ -516,7 +516,6 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
             >
               {doc?.path ?? "No file selected"}
             </span>
-            {dirty && <span className="status-pill warn">Unsaved</span>}
             {isTypstContent && doc && (
               <button
                 className={`btn btn-sm ${doc.meta.draft ? "btn-danger" : ""}`}
