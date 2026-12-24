@@ -7,16 +7,30 @@ interface TypstState {
   inMath: boolean;
   inEmphasis: boolean;
   inStrong: boolean;
+  inRaw: boolean;
+  inString: boolean;
+  /** Paren nesting inside a `#call(...)`, where strings may span lines. */
+  argDepth: number;
 }
 
 function isWordChar(ch: string | undefined): boolean {
   return ch !== undefined && /[a-zA-Z0-9]/.test(ch);
 }
 
+/** Style of plain markup text, which may be bold, italic, or both. */
+function markupStyle(state: TypstState): string | null {
+  if (state.inStrong) return state.inEmphasis ? "strong emphasis" : "strong";
+  return state.inEmphasis ? "emphasis" : null;
+}
+
 /**
  * CodeMirror 6 StreamLanguage for Typst & Twyla templates.
- * Supports multi-line `*strong*` and `_emphasis_` across soft line wraps
- * (respecting Typst's word-boundary rule for `_` and resetting on blank lines).
+ *
+ * The tokenizer only ever sees one line at a time, so any construct that can be
+ * soft-wrapped (`*strong*`, `_emphasis_`, inline raw, math, argument strings)
+ * must be tracked in the state rather than matched with a single regex. All of
+ * these reset on blank lines so an unclosed delimiter can't restyle the rest of
+ * the document.
  */
 export const typstLanguage = StreamLanguage.define<TypstState>({
   startState: () => ({
@@ -25,12 +39,18 @@ export const typstLanguage = StreamLanguage.define<TypstState>({
     inMath: false,
     inEmphasis: false,
     inStrong: false,
+    inRaw: false,
+    inString: false,
+    argDepth: 0,
   }),
   copyState: (state) => ({ ...state }),
   blankLine(state) {
     state.inEmphasis = false;
     state.inStrong = false;
     state.inMath = false;
+    state.inRaw = false;
+    state.inString = false;
+    state.argDepth = 0;
   },
   token(stream, state) {
     if (state.inBlockComment) {
@@ -60,6 +80,25 @@ export const typstLanguage = StreamLanguage.define<TypstState>({
       return "number";
     }
 
+    if (state.inRaw) {
+      if (stream.skipTo("`")) {
+        stream.next();
+        state.inRaw = false;
+      } else {
+        stream.skipToEnd();
+      }
+      return "monospace";
+    }
+
+    if (state.inString) {
+      if (stream.match(/^(?:\\.|[^"\\])*"/)) {
+        state.inString = false;
+      } else {
+        stream.skipToEnd();
+      }
+      return "string";
+    }
+
     // Start of line headings: `= Heading`, `== Subheading`, etc.
     if (stream.sol()) {
       if (stream.match(/^=+\s+/)) {
@@ -68,14 +107,14 @@ export const typstLanguage = StreamLanguage.define<TypstState>({
         stream.skipToEnd();
         return "heading";
       }
-      if (!state.inEmphasis && !state.inStrong) {
-        if (stream.match(/^\s*[-+]\s+/)) {
-          return "punctuation";
-        }
-        if (stream.match(/^\s*\d+\.\s+/)) {
-          return "punctuation";
-        }
+      if (stream.match(/^\s*(?:[-+]|\d+\.)\s+/)) {
+        return "punctuation";
       }
+    }
+
+    // Bare URLs, so that `//` isn't read as a comment or `_` as emphasis
+    if (stream.match(/^https?:\/\/[^\s[\]()"]*[^\s[\]()"_*.,]/)) {
+      return markupStyle(state);
     }
 
     // Comments
@@ -94,14 +133,18 @@ export const typstLanguage = StreamLanguage.define<TypstState>({
       return "monospace";
     }
 
-    // Inline raw code
-    if (stream.match(/`[^`\n]+`/)) {
+    // Inline raw code (two backticks are an empty raw element)
+    if (stream.match("``")) {
+      return "monospace";
+    }
+    if (stream.match("`")) {
+      state.inRaw = true;
       return "monospace";
     }
 
     // Escaped characters
-    if (stream.match(/\\./)) {
-      return state.inStrong ? "strong" : state.inEmphasis ? "emphasis" : "escape";
+    if (stream.match(/^\\./)) {
+      return markupStyle(state) ?? "escape";
     }
 
     // Math `$...$`
@@ -110,42 +153,48 @@ export const typstLanguage = StreamLanguage.define<TypstState>({
       return "number";
     }
 
-    // Multi-line `_emphasis_` continuation
-    if (state.inEmphasis) {
-      while (!stream.eol()) {
-        if (stream.match(/^\\./)) continue;
-        if (stream.peek() === "_") {
-          const after = stream.string[stream.pos + 1];
-          stream.next();
-          if (!isWordChar(after)) {
-            state.inEmphasis = false;
-            break;
-          }
-          continue;
-        }
-        stream.next();
+    // `*strong*` and `_emphasis_` delimiters. Inside a word (`snake_case`, `2*b`)
+    // they are literal text, and an opening one must be followed by its content.
+    const ch = stream.peek();
+    if (ch === "*" || ch === "_") {
+      const key = ch === "*" ? "inStrong" : "inEmphasis";
+      const prev = stream.string[stream.pos - 1];
+      const next = stream.string[stream.pos + 1];
+      stream.next();
+      if (isWordChar(prev) && isWordChar(next)) return markupStyle(state);
+      if (state[key]) {
+        const style = markupStyle(state);
+        state[key] = false;
+        return style;
       }
-      return "emphasis";
+      if (next !== undefined && !/\s/.test(next) && next !== ch) state[key] = true;
+      return markupStyle(state);
     }
 
-    // Multi-line `*strong*` continuation
-    if (state.inStrong) {
-      while (!stream.eol()) {
-        if (stream.match(/^\\./)) continue;
-        if (stream.peek() === "*") {
-          stream.next();
-          state.inStrong = false;
-          break;
-        }
-        stream.next();
+    // Parens of `#call(...)` / `#set element(...)`
+    if (ch === "(") {
+      stream.next();
+      const before = stream.string.slice(0, stream.pos);
+      if (state.argDepth > 0 || /#(?:(?:set|show|let)\s+)?[\w.-]+\($/.test(before)) {
+        state.argDepth++;
       }
-      return "strong";
+      return markupStyle(state);
+    }
+    if (ch === ")") {
+      stream.next();
+      if (state.argDepth > 0) state.argDepth--;
+      return markupStyle(state);
     }
 
-    // Strings (leave Typst code/attribute strings green, except prose quotes wrapping emphasis like `"_gardner_"`)
-    if (stream.peek() === '"') {
-      const m = stream.match(/^"(?:\\.|[^"\\])*"/);
-      if (m) return "string";
+    // Strings. Prose quotes look the same, so only call arguments may wrap lines
+    // and quotes in bold/italic prose keep the surrounding style.
+    if (ch === '"' && (state.argDepth > 0 || !markupStyle(state))) {
+      if (stream.match(/^"(?:\\.|[^"\\])*"/)) return "string";
+      if (state.argDepth > 0) {
+        state.inString = true;
+        stream.skipToEnd();
+        return "string";
+      }
     }
 
     // Heading labels `<foo-bar>`
@@ -161,61 +210,20 @@ export const typstLanguage = StreamLanguage.define<TypstState>({
       return "variableName";
     }
 
-    // Named parameters like `title:`, `alt:`, `left-label:`
-    if (stream.match(/\b[a-zA-Z][a-zA-Z0-9_-]*(?=\s*:)/)) {
-      return "attributeName";
-    }
-
-    // Start of `*strong*` (supports wrapping across lines; ignores `#import ...: *` and `a * b`)
-    if (stream.peek() === "*") {
-      const next = stream.string[stream.pos + 1];
-      if (next !== undefined && !/\s/.test(next) && next !== "*") {
-        stream.next();
-        state.inStrong = true;
-        while (!stream.eol()) {
-          if (stream.match(/^\\./)) continue;
-          if (stream.peek() === "*") {
-            stream.next();
-            state.inStrong = false;
-            break;
-          }
-          stream.next();
-        }
-        return "strong";
+    if (state.argDepth > 0 || !markupStyle(state)) {
+      // Named parameters like `title:`, `alt:`, `left-label:`
+      if (stream.match(/^[a-zA-Z][a-zA-Z0-9_-]*(?=\s*:)/)) {
+        return "attributeName";
       }
-    }
 
-    // Start of `_emphasis_` (Typst word-boundary rule: not preceded by word char, not followed by whitespace)
-    if (stream.peek() === "_") {
-      const prev = stream.pos > 0 ? stream.string[stream.pos - 1] : undefined;
-      const next = stream.string[stream.pos + 1];
-      if (!isWordChar(prev) && next !== undefined && !/\s/.test(next) && next !== "_") {
-        stream.next();
-        state.inEmphasis = true;
-        while (!stream.eol()) {
-          if (stream.match(/^\\./)) continue;
-          if (stream.peek() === "_") {
-            const after = stream.string[stream.pos + 1];
-            stream.next();
-            if (!isWordChar(after)) {
-              state.inEmphasis = false;
-              break;
-            }
-            continue;
-          }
-          stream.next();
-        }
-        return "emphasis";
+      // Booleans / none / auto
+      if (stream.match(/^(true|false|none|auto)\b/)) {
+        return "atom";
       }
-    }
-
-    // Booleans / none / auto
-    if (stream.match(/\b(true|false|none|auto)\b/)) {
-      return "atom";
     }
 
     stream.next();
-    return null;
+    return markupStyle(state);
   },
 });
 

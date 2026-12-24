@@ -20,6 +20,7 @@ import { threeWayMergeText } from "../src/server/merge";
 import { checkTypstGrammar } from "../src/server/grammar";
 import { buildMediaInventory } from "../src/server/media";
 import { runBlogDeploy } from "../src/server/workflow";
+import { typstLanguage } from "../src/client/typstLanguage";
 
 const cfg = loadConfig();
 const hasBlogRepo = fs.existsSync(path.join(cfg.blogRoot, "content", "main.typ"));
@@ -422,5 +423,53 @@ describe("Temporary RSS feed on deploy", () => {
     } finally {
       blog.cleanup();
     }
+  });
+});
+
+describe("Typst syntax highlighting", () => {
+  function tokens(src: string): Array<[string, string]> {
+    const out: Array<[string, string]> = [];
+    typstLanguage.parser.parse(src).iterate({
+      enter(node) {
+        if (node.name && node.name !== "Document") {
+          out.push([node.name, src.slice(node.from, node.to).trim()]);
+        }
+      },
+    });
+    return out;
+  }
+
+  test("keeps emphasis and strong across wrapped list items", () => {
+    expect(tokens("2. with the _model of the\n  month_#footnote[god] to")).toEqual([
+      ["punctuation", "2."],
+      ["emphasis", "_model of the"],
+      ["emphasis", "month_"],
+      ["variableName", "#footnote"],
+    ]);
+    expect(tokens("a *b _c\nd_ e* f")).toEqual([
+      ["strong", "*b"],
+      ["strong_emphasis", "_c"],
+      ["strong_emphasis", "d_"],
+      ["strong", "e*"],
+    ]);
+  });
+
+  test("keeps inline raw and argument strings across line breaks", () => {
+    expect(tokens("a `raw\ncode` b")).toEqual([
+      ["monospace", "`raw"],
+      ["monospace", "code`"],
+    ]);
+    expect(tokens('#link("x", "long\ntitle") b')).toEqual([
+      ["variableName", "#link"],
+      ["string", '"x"'],
+      ["string", '"long'],
+      ["string", 'title"'],
+    ]);
+  });
+
+  test("ignores intraword delimiters and resets on blank lines", () => {
+    expect(tokens("snake_case and 2*b\nmore")).toEqual([]);
+    expect(tokens("_open\n\nplain")).toEqual([["emphasis", "_open"]]);
+    expect(tokens("`open\n\nplain")).toEqual([["monospace", "`open"]]);
   });
 });
