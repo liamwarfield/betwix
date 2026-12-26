@@ -1,5 +1,5 @@
 import React, { useEffect, useImperativeHandle, useRef } from "react";
-import { EditorState, StateEffect, StateField } from "@codemirror/state";
+import { EditorState, StateEffect, StateField, type ChangeDesc } from "@codemirror/state";
 import {
   EditorView,
   drawSelection,
@@ -8,7 +8,14 @@ import {
   keymap,
   lineNumbers,
 } from "@codemirror/view";
-import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from "@codemirror/commands";
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentWithTab,
+  invertedEffects,
+  isolateHistory,
+} from "@codemirror/commands";
 import { search, searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { setDiagnostics, type Diagnostic } from "@codemirror/lint";
 import {
@@ -23,7 +30,7 @@ import {
   Undo2,
   WrapText,
 } from "lucide-react";
-import type { BlogDocument, GrammarLint } from "../../shared/types";
+import type { BlogDocument, GrammarLint, ResolvedReviewItem, ReviewAnchor } from "../../shared/types";
 import { setTypstDraftFlag } from "../../shared/typstMeta";
 import { betwixHighlightStyle, typstLanguage } from "../typstLanguage";
 import {
@@ -31,14 +38,27 @@ import {
   parseConflictBlocks,
   resolveAllConflictBlocks,
 } from "../mergeDecorations";
+import {
+  createReviewOverlayExtension,
+  setReviewOverlayEffect,
+  type ReviewOverlayCallbacks,
+} from "../reviewDecorations";
 
 export interface EditorHandle {
-  scrollToRange: (from: number, to: number) => void;
-  applyReplacement: (from: number, to: number, insert: string) => void;
+  scrollToRange: (from: number, to: number, focus?: boolean) => void;
+  applyReplacement: (from: number, to: number, insert: string, isolateUndo?: boolean) => void;
+  applyReviewSuggestion: (
+    from: number,
+    to: number,
+    insert: string,
+    meta: { id: string; docPath: string }
+  ) => void;
+  getDocText: () => string;
   insertAtCursor: (text: string) => void;
   replaceAllContent: (nextContent: string) => void;
   scrollToConflict: (dir: "first" | "next" | "prev") => void;
   resolveAllConflicts: (mode: "incoming" | "current" | "clean_incoming") => void;
+  getSelectionAnchor: () => ReviewAnchor | null;
 }
 
 interface EditorPaneProps {
@@ -48,8 +68,11 @@ interface EditorPaneProps {
   saving: boolean;
   autoSave: boolean;
   lints: GrammarLint[];
+  reviews: ResolvedReviewItem[];
+  selectedReviewId: string | null;
+  showReviewOverlays: boolean;
   style?: React.CSSProperties;
-  onChange: (next: string) => void;
+  onChange: (next: string, changes?: ChangeDesc, isFullReplace?: boolean) => void;
   onSave: () => void;
   onToggleAutoSave: () => void;
   onWrapLines: () => void;
@@ -57,6 +80,12 @@ interface EditorPaneProps {
   onApplyLintFix: (lint: GrammarLint, replacementText: string) => void;
   onAddWord: (word: string) => Promise<void>;
   onIgnoreLint: (lint: GrammarLint) => Promise<void>;
+  onSelectReview: (id: string, openPanel?: boolean) => void;
+  onAcceptReviewSuggestion: (item: ResolvedReviewItem, replacementText: string) => void;
+  onRejectReviewSuggestion: (item: ResolvedReviewItem) => void;
+  onResolveReviewComment: (item: ResolvedReviewItem) => void;
+  onUndoAcceptedSuggestion: (id: string, docPath: string) => void;
+  onRedoAcceptedSuggestion: (id: string, docPath: string, appliedReplacement: string) => void;
   onPasteImage: (
     file: File
   ) => Promise<{ localPath: string; typstPath: string; typstSnippet: string } | null>;
@@ -89,6 +118,12 @@ const SNIPPETS: Array<{ label: string; insert: string }> = [
 ];
 
 const setPathEffect = StateEffect.define<string>();
+const acceptedSuggestionEffect = StateEffect.define<{
+  id: string;
+  docPath: string;
+  appliedReplacement: string;
+  phase: "apply" | "undo" | "redo";
+}>();
 const pathField = StateField.define<string>({
   create: () => "",
   update(val, tr) {
@@ -106,6 +141,9 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       saving,
       autoSave,
       lints,
+      reviews,
+      selectedReviewId,
+      showReviewOverlays,
       style,
       onChange,
       onSave,
@@ -115,6 +153,12 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       onApplyLintFix,
       onAddWord,
       onIgnoreLint,
+      onSelectReview,
+      onAcceptReviewSuggestion,
+      onRejectReviewSuggestion,
+      onResolveReviewComment,
+      onUndoAcceptedSuggestion,
+      onRedoAcceptedSuggestion,
       onPasteImage,
       onUndoPastedImage,
       onRedoPastedImage,
@@ -145,6 +189,14 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
     const onUndoPastedImageRef = useRef(onUndoPastedImage);
     const onRedoPastedImageRef = useRef(onRedoPastedImage);
     const onConflictCountChangeRef = useRef(onConflictCountChange);
+    const reviewCallbacksRef = useRef<ReviewOverlayCallbacks>({
+      onSelect: onSelectReview,
+      onAccept: onAcceptReviewSuggestion,
+      onReject: onRejectReviewSuggestion,
+      onResolve: onResolveReviewComment,
+    });
+    const onUndoAcceptedSuggestionRef = useRef(onUndoAcceptedSuggestion);
+    const onRedoAcceptedSuggestionRef = useRef(onRedoAcceptedSuggestion);
     const pastedImagesRef = useRef<
       Map<string, { localPath: string; typstPath: string; file: File; deleted: boolean }>
     >(new Map());
@@ -159,6 +211,14 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
     onUndoPastedImageRef.current = onUndoPastedImage;
     onRedoPastedImageRef.current = onRedoPastedImage;
     onConflictCountChangeRef.current = onConflictCountChange;
+    onUndoAcceptedSuggestionRef.current = onUndoAcceptedSuggestion;
+    onRedoAcceptedSuggestionRef.current = onRedoAcceptedSuggestion;
+    reviewCallbacksRef.current = {
+      onSelect: onSelectReview,
+      onAccept: onAcceptReviewSuggestion,
+      onReject: onRejectReviewSuggestion,
+      onResolve: onResolveReviewComment,
+    };
 
     // Mount CodeMirror once
     useEffect(() => {
@@ -250,6 +310,21 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           highlightActiveLine(),
           drawSelection(),
           history(),
+          invertedEffects.of((tr) => {
+            const out: StateEffect<unknown>[] = [];
+            for (const e of tr.effects) {
+              if (e.is(acceptedSuggestionEffect)) {
+                const nextPhase = e.value.phase === "undo" ? "redo" : "undo";
+                out.push(
+                  acceptedSuggestionEffect.of({
+                    ...e.value,
+                    phase: nextPhase,
+                  })
+                );
+              }
+            }
+            return out;
+          }),
           search({ top: true }),
           highlightSelectionMatches(),
           EditorView.lineWrapping,
@@ -257,6 +332,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           typstLanguage,
           betwixHighlightStyle,
           mergeConflictDecorations,
+          createReviewOverlayExtension(reviewCallbacksRef),
           imageEventHandlers,
           saveKeymap,
           keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
@@ -277,7 +353,30 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
             }
             if (update.docChanged && !suppressChangeRef.current) {
               const nextText = update.state.doc.toString();
-              onChangeRef.current(nextText);
+              const startLen = update.startState.doc.length;
+              let isFullReplace = false;
+              if (startLen > 0) {
+                update.changes.iterChangedRanges((fromA, toA) => {
+                  if (fromA === 0 && toA === startLen) isFullReplace = true;
+                });
+              }
+              onChangeRef.current(nextText, update.changes, isFullReplace);
+
+              for (const tr of update.transactions) {
+                for (const e of tr.effects) {
+                  if (e.is(acceptedSuggestionEffect)) {
+                    if (e.value.phase === "undo") {
+                      onUndoAcceptedSuggestionRef.current(e.value.id, e.value.docPath);
+                    } else if (e.value.phase === "redo") {
+                      onRedoAcceptedSuggestionRef.current(
+                        e.value.id,
+                        e.value.docPath,
+                        e.value.appliedReplacement
+                      );
+                    }
+                  }
+                }
+              }
 
               if (pastedImagesRef.current.size > 0) {
                 const isUndo = update.transactions.some((tr) => tr.isUserEvent("undo"));
@@ -397,8 +496,21 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       view.dispatch(setDiagnostics(view.state, diags));
     }, [lints]);
 
+    // Push resolved review comments & suggestions into CodeMirror decorations
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({
+        effects: setReviewOverlayEffect.of({
+          items: reviews,
+          selectedId: selectedReviewId,
+          visible: showReviewOverlays,
+        }),
+      });
+    }, [reviews, selectedReviewId, showReviewOverlays]);
+
     useImperativeHandle(ref, () => ({
-      scrollToRange(from: number, to: number) {
+      scrollToRange(from: number, to: number, focus = true) {
         const view = viewRef.current;
         if (!view) return;
         const max = view.state.doc.length;
@@ -408,9 +520,9 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           selection: { anchor: a, head: b },
           effects: EditorView.scrollIntoView(a, { y: "center" }),
         });
-        view.focus();
+        if (focus) view.focus();
       },
-      applyReplacement(from: number, to: number, insert: string) {
+      applyReplacement(from: number, to: number, insert: string, isolateUndo = false) {
         const view = viewRef.current;
         if (!view) return;
         const max = view.state.doc.length;
@@ -420,8 +532,41 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           changes: { from: a, to: b, insert },
           selection: { anchor: a + insert.length },
           effects: EditorView.scrollIntoView(a, { y: "center" }),
+          ...(isolateUndo ? { annotations: isolateHistory.of("full") } : {}),
         });
         view.focus();
+      },
+      applyReviewSuggestion(
+        from: number,
+        to: number,
+        insert: string,
+        meta: { id: string; docPath: string }
+      ) {
+        const view = viewRef.current;
+        if (!view) return;
+        const normalizedInsert = insert.replace(/\r\n?/g, "\n");
+        const max = view.state.doc.length;
+        const a = Math.max(0, Math.min(from, max));
+        const b = Math.max(a, Math.min(to, max));
+        const anchor = a + normalizedInsert.length;
+        view.dispatch({
+          changes: { from: a, to: b, insert: normalizedInsert },
+          selection: { anchor },
+          effects: [
+            EditorView.scrollIntoView(a, { y: "center" }),
+            acceptedSuggestionEffect.of({
+              id: meta.id,
+              docPath: meta.docPath,
+              appliedReplacement: normalizedInsert,
+              phase: "apply",
+            }),
+          ],
+          annotations: isolateHistory.of("full"),
+        });
+        view.focus();
+      },
+      getDocText(): string {
+        return viewRef.current?.state.doc.toString() ?? "";
       },
       insertAtCursor(text: string) {
         const view = viewRef.current;
@@ -473,6 +618,24 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
         const view = viewRef.current;
         if (!view) return;
         resolveAllConflictBlocks(view, mode);
+      },
+      getSelectionAnchor(): ReviewAnchor | null {
+        const view = viewRef.current;
+        if (!view) return null;
+        const sel = view.state.selection.main;
+        if (sel.from === sel.to) return null;
+        const docState = view.state.doc;
+        const quote = docState.sliceString(sel.from, sel.to);
+        if (!quote.trim()) return null;
+        const before = docState.sliceString(Math.max(0, sel.from - 24), sel.from);
+        const after = docState.sliceString(sel.to, Math.min(docState.length, sel.to + 24));
+        const lineHint = docState.lineAt(sel.from).number;
+        return {
+          quote,
+          ...(before ? { before } : {}),
+          ...(after ? { after } : {}),
+          lineHint,
+        };
       },
     }));
 

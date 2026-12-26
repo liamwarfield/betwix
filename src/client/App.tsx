@@ -3,6 +3,7 @@ import {
   Cloud,
   Eye,
   GitBranch,
+  MessageSquareText,
   Settings,
   SpellCheck,
 } from "lucide-react";
@@ -15,16 +16,19 @@ import type {
   PublicConfig,
   TwylaStatus,
 } from "../shared/types";
+import type { ChangeDesc } from "@codemirror/state";
 import { api, SaveConflictError } from "./api";
 import { EditorPane, type EditorHandle } from "./components/EditorPane";
 import { MediaPanel } from "./components/MediaPanel";
 import { PreviewPane } from "./components/PreviewPane";
 import { ProofreadPanel } from "./components/ProofreadPanel";
+import { ReviewsPanel } from "./components/ReviewsPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { WorkflowModal } from "./components/WorkflowModal";
+import { useReviews } from "./useReviews";
 
-type RightTab = "preview" | "proofread" | "media";
+type RightTab = "preview" | "proofread" | "reviews" | "media";
 
 export const App: React.FC = () => {
   const [config, setConfig] = useState<PublicConfig | null>(null);
@@ -94,11 +98,31 @@ export const App: React.FC = () => {
   const activeDocRef = useRef<BlogDocument | null>(null);
   const contentRef = useRef(content);
   const savedContentRef = useRef(savedContent);
+  const activeConflictTotalRef = useRef(activeConflictTotal);
   activeDocRef.current = activeDoc;
   contentRef.current = content;
   savedContentRef.current = savedContent;
+  activeConflictTotalRef.current = activeConflictTotal;
 
   const dirty = activeDoc !== null && content !== savedContent;
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+  }, []);
+
+  const openReviewsTab = useCallback(() => setRightTab("reviews"), []);
+
+  const reviews = useReviews({
+    activeDoc,
+    activeDocRef,
+    content,
+    contentRef,
+    editorRef,
+    activeConflictTotalRef,
+    showToast,
+    openReviewsTab,
+  });
+  const { refreshSummaries: refreshReviewSummaries, refreshDoc: refreshDocReviews, resetForDoc: resetReviewsForDoc, mapCommentSpans, syncCommentAnchorsOnSave } = reviews;
 
   const startSplitDrag = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -132,10 +156,6 @@ export const App: React.FC = () => {
     }
   }, [splitPercent]);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-  }, []);
-
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 3200);
@@ -160,22 +180,32 @@ export const App: React.FC = () => {
     }
   }, [showToast]);
 
+  const handleEditorChange = useCallback(
+    (nextText: string, changes?: ChangeDesc, isFullReplace?: boolean) => {
+      setContent(nextText);
+      mapCommentSpans(nextText, changes, isFullReplace);
+    },
+    [mapCommentSpans]
+  );
+
   const openFile = useCallback(
     async (relPath: string) => {
       try {
         const doc = await api.readFile(relPath);
         setActiveDoc(doc);
+        activeDocRef.current = doc;
         setContent(doc.content);
         setSavedContent(doc.content);
         setExternalDiskDoc(null);
         setPreMergeContent(null);
         setMergeTargetDiskDoc(null);
         setActiveConflictTotal(0);
+        resetReviewsForDoc(relPath, true);
       } catch (err) {
         showToast(`Failed to open ${relPath}: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [showToast]
+    [resetReviewsForDoc, showToast]
   );
 
   const checkActiveFileFromDisk = useCallback(async () => {
@@ -225,6 +255,7 @@ export const App: React.FC = () => {
       if (firstPost) void openFile(firstPost.path);
     });
     void refreshMedia();
+    void refreshReviewSummaries();
 
     // Live Twyla SSE stream
     const es = new EventSource("/api/twyla/events");
@@ -248,6 +279,12 @@ export const App: React.FC = () => {
           if (data.path && data.path === activeDocRef.current?.path) {
             void checkActiveFileFromDisk();
           }
+        } else if (data.type === "reviews_changed") {
+          void refreshReviewSummaries();
+          const curPath = activeDocRef.current?.path;
+          if (curPath && (!data.path || data.path === curPath)) {
+            void refreshDocReviews(curPath);
+          }
         }
       } catch {
         // ignore
@@ -256,6 +293,10 @@ export const App: React.FC = () => {
 
     const onWindowFocus = () => {
       void checkActiveFileFromDisk();
+      void refreshReviewSummaries();
+      if (activeDocRef.current?.path) {
+        void refreshDocReviews(activeDocRef.current.path);
+      }
     };
     window.addEventListener("focus", onWindowFocus);
 
@@ -264,7 +305,14 @@ export const App: React.FC = () => {
       fileEs.close();
       window.removeEventListener("focus", onWindowFocus);
     };
-  }, [refreshFiles, openFile, refreshMedia, checkActiveFileFromDisk]);
+  }, [
+    refreshFiles,
+    openFile,
+    refreshMedia,
+    refreshReviewSummaries,
+    refreshDocReviews,
+    checkActiveFileFromDisk,
+  ]);
 
   // Save file (optimistic concurrency prevents clobbering external/agent edits)
   const handleSave = useCallback(async () => {
@@ -288,6 +336,7 @@ export const App: React.FC = () => {
       setPreMergeContent(null);
       setMergeTargetDiskDoc(null);
       void refreshFiles();
+      syncCommentAnchorsOnSave(activeDoc.path, content);
     } catch (err) {
       if (err instanceof SaveConflictError) {
         setExternalDiskDoc(err.disk);
@@ -298,7 +347,7 @@ export const App: React.FC = () => {
     } finally {
       setSaving(false);
     }
-  }, [activeDoc, content, savedContent, activeConflictTotal, externalDiskDoc, refreshFiles, showToast]);
+  }, [activeDoc, content, savedContent, activeConflictTotal, externalDiskDoc, refreshFiles, syncCommentAnchorsOnSave, showToast]);
 
   const handleOpenMerge = useCallback(async () => {
     if (!activeDoc || !externalDiskDoc) return;
@@ -487,8 +536,14 @@ export const App: React.FC = () => {
     const created = await api.createPage(payload);
     await refreshFiles();
     setActiveDoc(created);
+    activeDocRef.current = created;
     setContent(created.content);
     setSavedContent(created.content);
+    setExternalDiskDoc(null);
+    setPreMergeContent(null);
+    setMergeTargetDiskDoc(null);
+    setActiveConflictTotal(0);
+    resetReviewsForDoc(created.path, false);
     showToast(`Created ${created.path}`);
   };
 
@@ -593,11 +648,15 @@ export const App: React.FC = () => {
           files={files}
           activePath={activeDoc?.path ?? null}
           dirtyPath={dirty ? activeDoc?.path ?? null : null}
+          reviewSummaries={reviews.summaries}
           onSelect={(p) => {
             if (dirty && !confirm("You have unsaved changes. Switch files anyway?")) return;
             void openFile(p);
           }}
-          onRefresh={() => void refreshFiles()}
+          onRefresh={() => {
+            void refreshFiles();
+            void refreshReviewSummaries();
+          }}
           onCreatePage={handleCreatePage}
         />
 
@@ -610,8 +669,11 @@ export const App: React.FC = () => {
             saving={saving}
             autoSave={autoSave}
             lints={lints}
+            reviews={reviews.resolvedReviews}
+            selectedReviewId={reviews.selectedId}
+            showReviewOverlays={reviews.showOverlays && activeConflictTotal === 0}
             style={{ width: `${splitPercent}%` }}
-            onChange={setContent}
+            onChange={handleEditorChange}
             onSave={() => void handleSave()}
             onToggleAutoSave={() =>
               setAutoSave((v) => {
@@ -629,6 +691,12 @@ export const App: React.FC = () => {
             onApplyLintFix={handleApplyLintFix}
             onAddWord={handleAddWord}
             onIgnoreLint={handleIgnoreLint}
+            onSelectReview={reviews.selectFromEditor}
+            onAcceptReviewSuggestion={(item, rep) => void reviews.acceptSuggestion(item, rep)}
+            onRejectReviewSuggestion={(item) => void reviews.rejectSuggestion(item)}
+            onResolveReviewComment={(item) => void reviews.resolveComment(item)}
+            onUndoAcceptedSuggestion={reviews.onUndoAccepted}
+            onRedoAcceptedSuggestion={reviews.onRedoAccepted}
             onPasteImage={handlePasteImage}
             onUndoPastedImage={handleUndoPastedImage}
             onRedoPastedImage={handleRedoPastedImage}
@@ -680,6 +748,20 @@ export const App: React.FC = () => {
                   </span>
                 </button>
                 <button
+                  className={`tab-btn ${rightTab === "reviews" ? "active" : ""}`}
+                  onClick={() => setRightTab("reviews")}
+                >
+                  <MessageSquareText size={13} />
+                  Reviews
+                  <span
+                    className={`badge-count ${
+                      reviews.openHighCount > 0 ? "err" : reviews.openCount > 0 ? "warn" : ""
+                    }`}
+                  >
+                    {reviews.openCount}
+                  </span>
+                </button>
+                <button
                   className={`tab-btn ${rightTab === "media" ? "active" : ""}`}
                   onClick={() => setRightTab("media")}
                 >
@@ -721,6 +803,35 @@ export const App: React.FC = () => {
               />
             )}
 
+            {rightTab === "reviews" && (
+              <ReviewsPanel
+                key={activeDoc?.path ?? "__none__"}
+                docPath={activeDoc?.path ?? null}
+                items={reviews.resolvedReviews}
+                parseError={reviews.parseError}
+                mergeActive={activeConflictTotal > 0}
+                loading={reviews.loading}
+                selectedId={reviews.selectedId}
+                selectionNonce={reviews.selectionNonce}
+                showOverlays={reviews.showOverlays}
+                onToggleOverlays={reviews.toggleOverlays}
+                onRefresh={() => {
+                  if (activeDoc) void refreshDocReviews(activeDoc.path);
+                  void refreshReviewSummaries();
+                }}
+                onSelect={reviews.selectCard}
+                onAcceptSuggestion={reviews.acceptSuggestion}
+                onRejectSuggestion={reviews.rejectSuggestion}
+                onResolveComment={reviews.resolveComment}
+                onReopenItem={reviews.reopenItem}
+                onDeleteItem={reviews.deleteItem}
+                onReply={reviews.replyItem}
+                onCreateComment={reviews.createComment}
+                onClearResolved={reviews.clearResolved}
+                getEditorSelectionAnchor={() => editorRef.current?.getSelectionAnchor() ?? null}
+              />
+            )}
+
             {rightTab === "media" && (
               <MediaPanel
                 inventory={mediaInventory}
@@ -744,6 +855,7 @@ export const App: React.FC = () => {
             showToast("Settings saved");
             void refreshFiles();
             void refreshMedia();
+            void refreshReviewSummaries();
           }}
           onClose={() => setShowSettings(false)}
         />

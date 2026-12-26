@@ -4,17 +4,19 @@ import {
   FileText,
   Home,
   LayoutTemplate,
+  MessageSquareText,
   Palette,
   Plus,
   RefreshCw,
   X,
 } from "lucide-react";
-import type { BlogFileSummary, FileCategory } from "../../shared/types";
+import type { BlogFileSummary, DocumentReviewsSummary, FileCategory } from "../../shared/types";
 
 interface SidebarProps {
   files: BlogFileSummary[];
   activePath: string | null;
   dirtyPath: string | null;
+  reviewSummaries: Record<string, DocumentReviewsSummary>;
   onSelect: (path: string) => void;
   onRefresh: () => void;
   onCreatePage: (payload: {
@@ -56,6 +58,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   files,
   activePath,
   dirtyPath,
+  reviewSummaries,
   onSelect,
   onRefresh,
   onCreatePage,
@@ -154,6 +157,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 const isActive = f.path === activePath;
                 const isDirty = f.path === dirtyPath;
                 const displayTitle = f.meta.title || f.name;
+                const reviewSum = reviewSummaries[f.path];
+                const openReviews = reviewSum?.open ?? 0;
                 return (
                   <button
                     key={f.path}
@@ -174,7 +179,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           {isDirty ? " •" : ""}
                         </span>
                       </span>
-                      {f.meta.draft && <span className="draft-tag">DRAFT</span>}
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                        {openReviews > 0 && (
+                          <span
+                            className={`review-sidebar-tag ${reviewSum.high > 0 ? "is-high" : ""}`}
+                            title={`${reviewSum.suggestions} open suggestion(s), ${reviewSum.comments} open comment(s)`}
+                          >
+                            <MessageSquareText size={10} />
+                            {openReviews}
+                          </span>
+                        )}
+                        {f.meta.draft && <span className="draft-tag">DRAFT</span>}
+                      </span>
                     </div>
                     <div className="file-sub">
                       <span>{f.meta.date ?? f.slug}</span>

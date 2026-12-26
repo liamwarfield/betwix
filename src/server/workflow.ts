@@ -105,7 +105,14 @@ export async function getGitStatus(cfg: InternalConfig): Promise<GitStatusRespon
     }
     const status = line.slice(0, 2).trim() || "?";
     const filePath = line.slice(3).trim();
-    if (filePath) changes.push({ status, path: filePath });
+    const isBetwixMeta =
+      filePath === ".betwix" ||
+      filePath.startsWith(".betwix/") ||
+      filePath.includes("/.betwix/") ||
+      filePath.endsWith("/.betwix");
+    if (filePath && !isBetwixMeta) {
+      changes.push({ status, path: filePath });
+    }
   }
 
   const recentCommits = logRes.stdout
@@ -159,6 +166,22 @@ export async function commitAndPushBlog(
     extraEnv: NON_INTERACTIVE_GIT_ENV,
   });
   if (!add.ok) return add;
+
+  // Never stage local Betwix review sidecars (works whether .betwix/ is gitignored or not,
+  // and on repos with or without an initial commit).
+  const hasHead = await execCmd(["git", "rev-parse", "--verify", "HEAD"], cfg.blogRoot, {
+    extraEnv: NON_INTERACTIVE_GIT_ENV,
+  });
+  const unstageBetwix = hasHead.ok
+    ? await execCmd(["git", "reset", "-q", "--", ".betwix"], cfg.blogRoot, {
+        extraEnv: NON_INTERACTIVE_GIT_ENV,
+      })
+    : await execCmd(
+        ["git", "rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--", ".betwix"],
+        cfg.blogRoot,
+        { extraEnv: NON_INTERACTIVE_GIT_ENV }
+      );
+  if (!unstageBetwix.ok) return unstageBetwix;
 
   const commit = await execCmd(["git", "commit", "-m", msg], cfg.blogRoot, {
     extraEnv: NON_INTERACTIVE_GIT_ENV,
