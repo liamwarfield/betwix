@@ -20,6 +20,17 @@ import { threeWayMergeText } from "../src/server/merge";
 import { checkTypstGrammar } from "../src/server/grammar";
 import { buildMediaInventory } from "../src/server/media";
 import { runBlogDeploy } from "../src/server/workflow";
+import { computeInlineDiff, resolveReviewAnchor, resolveReviewItems } from "../src/shared/reviewAnchor";
+import {
+  addReviewItems,
+  addReviewReply,
+  clearResolvedReviews,
+  deleteReviewItem,
+  getDocumentReviews,
+  listReviewSummaries,
+  updateReviewItem,
+} from "../src/server/reviews";
+import { BlogFileWatcher } from "../src/server/watcher";
 
 const cfg = loadConfig();
 const hasBlogRepo = fs.existsSync(path.join(cfg.blogRoot, "content", "main.typ"));
@@ -421,6 +432,247 @@ describe("Temporary RSS feed on deploy", () => {
       expect(fs.readFileSync(blog.feed, "utf8")).toBe("native");
     } finally {
       blog.cleanup();
+    }
+  });
+});
+
+describe("Agent reviews (Google Docs-style comments & suggestions)", () => {
+  test("resolves quote anchors with exact, disambiguated, whitespace-wrapped, and outdated handling", () => {
+    const doc = [
+      "= Draft Post",
+      "",
+      "This blog powered by twyla.",
+      "I use typst here and also typst over here.",
+      "And delete",
+      "  asset from the Github repo.",
+    ].join("\n");
+
+    // Exact match
+    const exact = resolveReviewAnchor(doc, { quote: "This blog powered by twyla" });
+    expect(exact).not.toBeNull();
+    expect(exact!.line).toBe(3);
+    expect(exact!.matchType).toBe("exact");
+    expect(doc.slice(exact!.from, exact!.to)).toBe("This blog powered by twyla");
+
+    // Disambiguate duplicate "typst" via `before`
+    const secondByContext = resolveReviewAnchor(doc, {
+      quote: "typst",
+      before: "and also ",
+    });
+    expect(secondByContext).not.toBeNull();
+    expect(doc.slice(secondByContext!.from - 9, secondByContext!.to)).toBe("and also typst");
+
+    // Disambiguate duplicate across lines via `lineHint`
+    const dupDoc = "typst first\n\nmiddle\n\ntypst second\n";
+    const byHint = resolveReviewAnchor(dupDoc, { quote: "typst", lineHint: 5 });
+    expect(byHint).not.toBeNull();
+    expect(byHint!.line).toBe(5);
+
+    // Whitespace-flexible match survives 80-col line wrapping
+    const wrapped = resolveReviewAnchor(doc, {
+      quote: "And delete asset from the Github repo.",
+    });
+    expect(wrapped).not.toBeNull();
+    expect(wrapped!.matchType).toBe("whitespace");
+    expect(wrapped!.line).toBe(5);
+    expect(wrapped!.endLine).toBe(6);
+    expect(doc.slice(wrapped!.from, wrapped!.to)).toBe("And delete\n  asset from the Github repo.");
+
+    // Document-level comments are not outdated; missing quotes are marked outdated
+    const resolved = resolveReviewItems(doc, [
+      {
+        id: "c1",
+        kind: "comment",
+        status: "open",
+        author: "Gemini",
+        comment: "Overall verdict",
+        anchor: null,
+        createdAt: "2026-12-26T00:00:00.000Z",
+        replies: [],
+      },
+      {
+        id: "s1",
+        kind: "suggestion",
+        status: "open",
+        author: "Gemini",
+        comment: "Missing word",
+        anchor: { quote: "text that no longer exists" },
+        replacement: "fixed text",
+        createdAt: "2026-12-26T00:00:00.000Z",
+        replies: [],
+      },
+    ]);
+    expect(resolved[0].outdated).toBe(false);
+    expect(resolved[0].resolvedAnchor).toBeNull();
+    expect(resolved[1].outdated).toBe(true);
+    expect(resolved[1].resolvedAnchor).toBeNull();
+  });
+
+  test("computeInlineDiff isolates minimal word-level insertions, deletions, and replacements", () => {
+    expect(
+      computeInlineDiff("This blog powered by twyla", "This blog is powered by twyla")
+    ).toEqual([
+      { type: "equal", text: "This blog " },
+      { type: "ins", text: "is " },
+      { type: "equal", text: "powered by twyla" },
+    ]);
+
+    expect(computeInlineDiff("with a my favorite", "with my favorite")).toEqual([
+      { type: "equal", text: "with " },
+      { type: "del", text: "a " },
+      { type: "equal", text: "my favorite" },
+    ]);
+
+    expect(computeInlineDiff("really should be used", "really shouldn't be used")).toEqual([
+      { type: "equal", text: "really " },
+      { type: "del", text: "should" },
+      { type: "ins", text: "shouldn't" },
+      { type: "equal", text: " be used" },
+    ]);
+  });
+
+  test("review store persists CRUD, replies, summaries, hand-written JSON, and cleanup", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "betwix-reviews-test-"));
+    try {
+      const tmpCfg = { ...cfg, blogRoot: tmpRoot };
+      fs.mkdirSync(path.join(tmpRoot, "content"), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpRoot, "content", "demo.typ"),
+        "This blog powered by twyla.\n\nA normally vendored tool.\n",
+        "utf8"
+      );
+
+      // Add overall comment + suggestion with alternatives + outdated suggestion
+      const added = addReviewItems(tmpCfg, "content/demo.typ", [
+        {
+          kind: "comment",
+          author: "Gemini",
+          title: "Overall Verdict",
+          category: "overall",
+          severity: "high",
+          anchor: null,
+          comment: "Strong voice, needs a clearer ending.",
+        },
+        {
+          kind: "suggestion",
+          author: "Gemini",
+          category: "word-choice",
+          severity: "high",
+          anchor: { quote: "normally vendored", lineHint: 3 },
+          replacement: "off-the-shelf",
+          alternatives: ["commercial", "vendor-supplied"],
+          comment: "Vendored usually means copied dependencies.",
+        },
+        {
+          kind: "suggestion",
+          author: "Gemini",
+          anchor: { quote: "nonexistent phrase" },
+          replacement: "something",
+          comment: "Should be flagged outdated.",
+        },
+      ]);
+
+      expect(added.created.length).toBe(3);
+      expect(added.outdatedIds).toEqual([added.created[2].id]);
+      expect(added.created[1].resolvedAnchor?.line).toBe(3);
+      expect(added.created[1].alternatives).toEqual(["commercial", "vendor-supplied"]);
+
+      // Suggestion without anchor.quote is rejected
+      expect(() =>
+        addReviewItems(tmpCfg, "content/demo.typ", [
+          { kind: "suggestion", comment: "Bad", replacement: "x", anchor: null },
+        ])
+      ).toThrow();
+
+      // Summaries reflect open counts
+      const summaries = listReviewSummaries(tmpCfg);
+      expect(summaries).toEqual([
+        {
+          documentPath: "content/demo.typ",
+          open: 3,
+          suggestions: 2,
+          comments: 1,
+          high: 2,
+          resolved: 0,
+        },
+      ]);
+
+      // Reply + accept + reopen + clear resolved
+      const sugId = added.created[1].id;
+      const afterReply = addReviewReply(tmpCfg, "content/demo.typ", sugId, {
+        author: "Liam",
+        text: "Good catch, going with off-the-shelf.",
+      });
+      expect(afterReply.items.find((i) => i.id === sugId)!.replies.length).toBe(1);
+
+      const afterAccept = updateReviewItem(tmpCfg, "content/demo.typ", sugId, {
+        status: "accepted",
+        appliedReplacement: "off-the-shelf",
+      });
+      expect(afterAccept.items.find((i) => i.id === sugId)!.status).toBe("accepted");
+      expect(afterAccept.items.find((i) => i.id === sugId)!.resolvedAt).toBeDefined();
+
+      const afterClear = clearResolvedReviews(tmpCfg, "content/demo.typ");
+      expect(afterClear.items.length).toBe(2);
+
+      // Delete remaining items -> removes sidecar JSON file cleanly
+      for (const it of afterClear.items) {
+        deleteReviewItem(tmpCfg, "content/demo.typ", it.id);
+      }
+      expect(
+        fs.existsSync(path.join(tmpRoot, ".betwix/reviews/content/demo.typ.json"))
+      ).toBe(false);
+
+      // Forgiving loader handles minimal hand-written JSON array with shorthand fields
+      const handWrittenPath = path.join(tmpRoot, ".betwix/reviews/content/demo.typ.json");
+      fs.mkdirSync(path.dirname(handWrittenPath), { recursive: true });
+      fs.writeFileSync(
+        handWrittenPath,
+        JSON.stringify([
+          {
+            quote: "This blog powered by twyla",
+            replacement: "This blog is powered by twyla",
+            comment: "Missing verb.",
+            severity: "critical",
+          },
+        ]),
+        "utf8"
+      );
+      const loaded = getDocumentReviews(tmpCfg, "content/demo.typ");
+      expect(loaded.items.length).toBe(1);
+      expect(loaded.items[0].kind).toBe("suggestion");
+      expect(loaded.items[0].severity).toBe("high");
+      expect(loaded.items[0].resolvedAnchor?.line).toBe(1);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("BlogFileWatcher emits reviews_changed when .betwix/reviews is created dynamically", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "betwix-watch-reviews-"));
+    const watcher = new BlogFileWatcher();
+    try {
+      fs.mkdirSync(path.join(tmpRoot, "content"), { recursive: true });
+      const events: Array<{ type: string; path?: string }> = [];
+      watcher.subscribe((ev) => events.push(ev));
+      watcher.start(tmpRoot);
+
+      // Create .betwix/reviews/content/post.typ.json AFTER watcher started
+      const reviewDir = path.join(tmpRoot, ".betwix", "reviews", "content");
+      fs.mkdirSync(reviewDir, { recursive: true });
+      await new Promise((r) => setTimeout(r, 80));
+      fs.writeFileSync(
+        path.join(reviewDir, "post.typ.json"),
+        JSON.stringify({ version: 1, documentPath: "content/post.typ", items: [] }),
+        "utf8"
+      );
+
+      // Wait for 120ms debounce + fs.watch delivery
+      await new Promise((r) => setTimeout(r, 350));
+      expect(events.some((e) => e.type === "reviews_changed")).toBe(true);
+    } finally {
+      watcher.stop();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

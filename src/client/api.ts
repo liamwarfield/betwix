@@ -3,10 +3,17 @@ import type {
   BlogFileSummary,
   CommandResult,
   ConfigUpdatePayload,
+  CreateReviewItemInput,
+  DocumentReviewsResponse,
+  DocumentReviewsSummary,
   GitStatusResponse,
   GrammarCheckResponse,
   MediaInventory,
   PublicConfig,
+  ResolvedReviewItem,
+  ReviewAnchor,
+  ReviewItemStatus,
+  ReviewSeverity,
   ThreeWayMergeResult,
   TwylaStatus,
 } from "../shared/types";
@@ -152,6 +159,56 @@ export const api = {
     req<{ ok: boolean }>("/api/grammar/ignore", {
       method: "POST",
       body: JSON.stringify({ problemText, message }),
+    }),
+
+  getReviewSummaries: () =>
+    req<{ summaries: DocumentReviewsSummary[] }>("/api/reviews/summary"),
+  getDocumentReviews: (path: string) =>
+    req<DocumentReviewsResponse>(`/api/reviews?path=${encodeURIComponent(path)}`),
+  addReviewItems: (path: string, items: CreateReviewItemInput[]) =>
+    req<{
+      documentPath: string;
+      reviewFilePath: string;
+      created: ResolvedReviewItem[];
+      outdatedIds: string[];
+      items: ResolvedReviewItem[];
+    }>("/api/reviews", {
+      method: "POST",
+      body: JSON.stringify({ path, items }),
+    }),
+  updateReviewItem: (
+    path: string,
+    id: string,
+    patch: {
+      status?: ReviewItemStatus;
+      comment?: string;
+      title?: string;
+      category?: string;
+      severity?: ReviewSeverity;
+      replacement?: string;
+      alternatives?: string[];
+      anchor?: ReviewAnchor | null;
+      appliedReplacement?: string;
+    }
+  ) =>
+    req<DocumentReviewsResponse>("/api/reviews/item", {
+      method: "PATCH",
+      body: JSON.stringify({ path, id, ...patch }),
+    }),
+  addReviewReply: (path: string, id: string, text: string, author = "Liam") =>
+    req<DocumentReviewsResponse>("/api/reviews/reply", {
+      method: "POST",
+      body: JSON.stringify({ path, id, text, author }),
+    }),
+  deleteReviewItem: (path: string, id: string) =>
+    req<DocumentReviewsResponse>("/api/reviews/item", {
+      method: "DELETE",
+      body: JSON.stringify({ path, id }),
+    }),
+  clearResolvedReviews: (path: string) =>
+    req<DocumentReviewsResponse>("/api/reviews/clear-resolved", {
+      method: "POST",
+      body: JSON.stringify({ path }),
     }),
 
   getMedia: (verifySample = false) =>

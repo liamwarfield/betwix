@@ -23,7 +23,7 @@ import {
   Undo2,
   WrapText,
 } from "lucide-react";
-import type { BlogDocument, GrammarLint } from "../../shared/types";
+import type { BlogDocument, GrammarLint, ResolvedReviewItem, ReviewAnchor } from "../../shared/types";
 import { setTypstDraftFlag } from "../../shared/typstMeta";
 import { betwixHighlightStyle, typstLanguage } from "../typstLanguage";
 import {
@@ -31,14 +31,20 @@ import {
   parseConflictBlocks,
   resolveAllConflictBlocks,
 } from "../mergeDecorations";
+import {
+  createReviewOverlayExtension,
+  setReviewOverlayEffect,
+  type ReviewOverlayCallbacks,
+} from "../reviewDecorations";
 
 export interface EditorHandle {
   scrollToRange: (from: number, to: number) => void;
-  applyReplacement: (from: number, to: number, insert: string) => void;
+  applyReplacement: (from: number, to: number, insert: string, isolateUndo?: boolean) => void;
   insertAtCursor: (text: string) => void;
   replaceAllContent: (nextContent: string) => void;
   scrollToConflict: (dir: "first" | "next" | "prev") => void;
   resolveAllConflicts: (mode: "incoming" | "current" | "clean_incoming") => void;
+  getSelectionAnchor: () => ReviewAnchor | null;
 }
 
 interface EditorPaneProps {
@@ -48,6 +54,9 @@ interface EditorPaneProps {
   saving: boolean;
   autoSave: boolean;
   lints: GrammarLint[];
+  reviews: ResolvedReviewItem[];
+  selectedReviewId: string | null;
+  showReviewOverlays: boolean;
   style?: React.CSSProperties;
   onChange: (next: string) => void;
   onSave: () => void;
@@ -57,6 +66,10 @@ interface EditorPaneProps {
   onApplyLintFix: (lint: GrammarLint, replacementText: string) => void;
   onAddWord: (word: string) => Promise<void>;
   onIgnoreLint: (lint: GrammarLint) => Promise<void>;
+  onSelectReview: (id: string, openPanel?: boolean) => void;
+  onAcceptReviewSuggestion: (item: ResolvedReviewItem, replacementText: string) => void;
+  onRejectReviewSuggestion: (item: ResolvedReviewItem) => void;
+  onResolveReviewComment: (item: ResolvedReviewItem) => void;
   onPasteImage: (
     file: File
   ) => Promise<{ localPath: string; typstPath: string; typstSnippet: string } | null>;
@@ -106,6 +119,9 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       saving,
       autoSave,
       lints,
+      reviews,
+      selectedReviewId,
+      showReviewOverlays,
       style,
       onChange,
       onSave,
@@ -115,6 +131,10 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       onApplyLintFix,
       onAddWord,
       onIgnoreLint,
+      onSelectReview,
+      onAcceptReviewSuggestion,
+      onRejectReviewSuggestion,
+      onResolveReviewComment,
       onPasteImage,
       onUndoPastedImage,
       onRedoPastedImage,
@@ -145,6 +165,12 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
     const onUndoPastedImageRef = useRef(onUndoPastedImage);
     const onRedoPastedImageRef = useRef(onRedoPastedImage);
     const onConflictCountChangeRef = useRef(onConflictCountChange);
+    const reviewCallbacksRef = useRef<ReviewOverlayCallbacks>({
+      onSelect: onSelectReview,
+      onAccept: onAcceptReviewSuggestion,
+      onReject: onRejectReviewSuggestion,
+      onResolve: onResolveReviewComment,
+    });
     const pastedImagesRef = useRef<
       Map<string, { localPath: string; typstPath: string; file: File; deleted: boolean }>
     >(new Map());
@@ -159,6 +185,12 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
     onUndoPastedImageRef.current = onUndoPastedImage;
     onRedoPastedImageRef.current = onRedoPastedImage;
     onConflictCountChangeRef.current = onConflictCountChange;
+    reviewCallbacksRef.current = {
+      onSelect: onSelectReview,
+      onAccept: onAcceptReviewSuggestion,
+      onReject: onRejectReviewSuggestion,
+      onResolve: onResolveReviewComment,
+    };
 
     // Mount CodeMirror once
     useEffect(() => {
@@ -257,6 +289,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           typstLanguage,
           betwixHighlightStyle,
           mergeConflictDecorations,
+          createReviewOverlayExtension(reviewCallbacksRef),
           imageEventHandlers,
           saveKeymap,
           keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
@@ -397,6 +430,19 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       view.dispatch(setDiagnostics(view.state, diags));
     }, [lints]);
 
+    // Push resolved review comments & suggestions into CodeMirror decorations
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({
+        effects: setReviewOverlayEffect.of({
+          items: reviews,
+          selectedId: selectedReviewId,
+          visible: showReviewOverlays,
+        }),
+      });
+    }, [reviews, selectedReviewId, showReviewOverlays]);
+
     useImperativeHandle(ref, () => ({
       scrollToRange(from: number, to: number) {
         const view = viewRef.current;
@@ -410,7 +456,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
         });
         view.focus();
       },
-      applyReplacement(from: number, to: number, insert: string) {
+      applyReplacement(from: number, to: number, insert: string, isolateUndo = false) {
         const view = viewRef.current;
         if (!view) return;
         const max = view.state.doc.length;
@@ -420,6 +466,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           changes: { from: a, to: b, insert },
           selection: { anchor: a + insert.length },
           effects: EditorView.scrollIntoView(a, { y: "center" }),
+          ...(isolateUndo ? { annotations: isolateHistory.of("full") } : {}),
         });
         view.focus();
       },
@@ -473,6 +520,24 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
         const view = viewRef.current;
         if (!view) return;
         resolveAllConflictBlocks(view, mode);
+      },
+      getSelectionAnchor(): ReviewAnchor | null {
+        const view = viewRef.current;
+        if (!view) return null;
+        const sel = view.state.selection.main;
+        if (sel.from === sel.to) return null;
+        const docState = view.state.doc;
+        const quote = docState.sliceString(sel.from, sel.to);
+        if (!quote.trim()) return null;
+        const before = docState.sliceString(Math.max(0, sel.from - 24), sel.from);
+        const after = docState.sliceString(sel.to, Math.min(docState.length, sel.to + 24));
+        const lineHint = docState.lineAt(sel.from).number;
+        return {
+          quote,
+          ...(before ? { before } : {}),
+          ...(after ? { after } : {}),
+          lineHint,
+        };
       },
     }));
 

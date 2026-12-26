@@ -1,30 +1,37 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Cloud,
   Eye,
   GitBranch,
+  MessageSquareText,
   Settings,
   SpellCheck,
 } from "lucide-react";
 import type {
   BlogDocument,
   BlogFileSummary,
+  CreateReviewItemInput,
+  DocumentReviewsSummary,
   FileWatchEvent,
   GrammarLint,
   MediaInventory,
   PublicConfig,
+  ResolvedReviewItem,
+  ReviewItem,
   TwylaStatus,
 } from "../shared/types";
+import { resolveReviewItems } from "../shared/reviewAnchor";
 import { api, SaveConflictError } from "./api";
 import { EditorPane, type EditorHandle } from "./components/EditorPane";
 import { MediaPanel } from "./components/MediaPanel";
 import { PreviewPane } from "./components/PreviewPane";
 import { ProofreadPanel } from "./components/ProofreadPanel";
+import { ReviewsPanel } from "./components/ReviewsPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { WorkflowModal } from "./components/WorkflowModal";
 
-type RightTab = "preview" | "proofread" | "media";
+type RightTab = "preview" | "proofread" | "reviews" | "media";
 
 export const App: React.FC = () => {
   const [config, setConfig] = useState<PublicConfig | null>(null);
@@ -65,6 +72,20 @@ export const App: React.FC = () => {
   const [mediaInventory, setMediaInventory] = useState<MediaInventory | null>(null);
   const [mediaLoading, setMediaLoading] = useState(false);
 
+  // Agent Reviews (Google Docs-style comments & suggested changes)
+  const [rawReviews, setRawReviews] = useState<ReviewItem[]>([]);
+  const [reviewsLoading, setReviewsLoading] = useState(false);
+  const [reviewSummaries, setReviewSummaries] = useState<Record<string, DocumentReviewsSummary>>({});
+  const [selectedReviewId, setSelectedReviewId] = useState<string | null>(null);
+  const [showReviewOverlays, setShowReviewOverlays] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("betwix:showReviewOverlays");
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
+
   // External disk change & inline VS Code merge state
   const [externalDiskDoc, setExternalDiskDoc] = useState<BlogDocument | null>(null);
   const [mergingExternal, setMergingExternal] = useState(false);
@@ -99,6 +120,21 @@ export const App: React.FC = () => {
   savedContentRef.current = savedContent;
 
   const dirty = activeDoc !== null && content !== savedContent;
+
+  const resolvedReviews = useMemo(
+    () => resolveReviewItems(content, rawReviews),
+    [content, rawReviews]
+  );
+
+  const openReviewCount = useMemo(
+    () => resolvedReviews.filter((r) => r.status === "open").length,
+    [resolvedReviews]
+  );
+
+  const openHighReviewCount = useMemo(
+    () => resolvedReviews.filter((r) => r.status === "open" && r.severity === "high").length,
+    [resolvedReviews]
+  );
 
   const startSplitDrag = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -160,6 +196,33 @@ export const App: React.FC = () => {
     }
   }, [showToast]);
 
+  const refreshReviewSummaries = useCallback(async () => {
+    try {
+      const res = await api.getReviewSummaries();
+      const map: Record<string, DocumentReviewsSummary> = {};
+      for (const s of res.summaries) {
+        map[s.documentPath] = s;
+      }
+      setReviewSummaries(map);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshDocReviews = useCallback(async (relPath: string) => {
+    setReviewsLoading(true);
+    try {
+      const res = await api.getDocumentReviews(relPath);
+      if (activeDocRef.current?.path === relPath || !activeDocRef.current) {
+        setRawReviews(res.items);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setReviewsLoading(false);
+    }
+  }, []);
+
   const openFile = useCallback(
     async (relPath: string) => {
       try {
@@ -171,6 +234,19 @@ export const App: React.FC = () => {
         setPreMergeContent(null);
         setMergeTargetDiskDoc(null);
         setActiveConflictTotal(0);
+        setSelectedReviewId(null);
+        void api
+          .getDocumentReviews(relPath)
+          .then((res) => {
+            if (activeDocRef.current?.path === relPath) {
+              setRawReviews(res.items);
+            }
+          })
+          .catch(() => {
+            if (activeDocRef.current?.path === relPath) {
+              setRawReviews([]);
+            }
+          });
       } catch (err) {
         showToast(`Failed to open ${relPath}: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -225,6 +301,7 @@ export const App: React.FC = () => {
       if (firstPost) void openFile(firstPost.path);
     });
     void refreshMedia();
+    void refreshReviewSummaries();
 
     // Live Twyla SSE stream
     const es = new EventSource("/api/twyla/events");
@@ -248,6 +325,12 @@ export const App: React.FC = () => {
           if (data.path && data.path === activeDocRef.current?.path) {
             void checkActiveFileFromDisk();
           }
+        } else if (data.type === "reviews_changed") {
+          void refreshReviewSummaries();
+          const curPath = activeDocRef.current?.path;
+          if (curPath && (!data.path || data.path === curPath)) {
+            void refreshDocReviews(curPath);
+          }
         }
       } catch {
         // ignore
@@ -256,6 +339,10 @@ export const App: React.FC = () => {
 
     const onWindowFocus = () => {
       void checkActiveFileFromDisk();
+      void refreshReviewSummaries();
+      if (activeDocRef.current?.path) {
+        void refreshDocReviews(activeDocRef.current.path);
+      }
     };
     window.addEventListener("focus", onWindowFocus);
 
@@ -264,7 +351,14 @@ export const App: React.FC = () => {
       fileEs.close();
       window.removeEventListener("focus", onWindowFocus);
     };
-  }, [refreshFiles, openFile, refreshMedia, checkActiveFileFromDisk]);
+  }, [
+    refreshFiles,
+    openFile,
+    refreshMedia,
+    refreshReviewSummaries,
+    refreshDocReviews,
+    checkActiveFileFromDisk,
+  ]);
 
   // Save file (optimistic concurrency prevents clobbering external/agent edits)
   const handleSave = useCallback(async () => {
@@ -465,6 +559,163 @@ export const App: React.FC = () => {
     []
   );
 
+  // --- Agent Review handlers ---
+  const handleToggleReviewOverlays = useCallback(() => {
+    setShowReviewOverlays((v) => {
+      const next = !v;
+      try {
+        localStorage.setItem("betwix:showReviewOverlays", String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const handleSelectReviewFromEditor = useCallback((id: string, openPanel = false) => {
+    setSelectedReviewId(id);
+    if (openPanel) {
+      setRightTab("reviews");
+    }
+  }, []);
+
+  const handleSelectReviewCard = useCallback((item: ResolvedReviewItem) => {
+    setSelectedReviewId(item.id);
+    if (item.resolvedAnchor) {
+      editorRef.current?.scrollToRange(item.resolvedAnchor.from, item.resolvedAnchor.to);
+    }
+  }, []);
+
+  const handleAcceptReviewSuggestion = useCallback(
+    async (item: ResolvedReviewItem, replacementText: string) => {
+      const cur = activeDocRef.current;
+      if (!cur) return;
+      const anchor = item.resolvedAnchor;
+      if (!anchor) {
+        showToast("Cannot apply suggestion: quoted text no longer matches document");
+        return;
+      }
+      editorRef.current?.applyReplacement(anchor.from, anchor.to, replacementText, true);
+      try {
+        const res = await api.updateReviewItem(cur.path, item.id, {
+          status: "accepted",
+          appliedReplacement: replacementText,
+        });
+        setRawReviews(res.items);
+        void refreshReviewSummaries();
+        showToast("Accepted suggestion (Ctrl+Z to undo edit)");
+      } catch (err) {
+        showToast(`Failed to update review: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [refreshReviewSummaries, showToast]
+  );
+
+  const handleRejectReviewSuggestion = useCallback(
+    async (item: ResolvedReviewItem) => {
+      const cur = activeDocRef.current;
+      if (!cur) return;
+      try {
+        const res = await api.updateReviewItem(cur.path, item.id, { status: "rejected" });
+        setRawReviews(res.items);
+        void refreshReviewSummaries();
+      } catch (err) {
+        showToast(`Failed to reject suggestion: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [refreshReviewSummaries, showToast]
+  );
+
+  const handleResolveReviewComment = useCallback(
+    async (item: ResolvedReviewItem) => {
+      const cur = activeDocRef.current;
+      if (!cur) return;
+      try {
+        const res = await api.updateReviewItem(cur.path, item.id, { status: "resolved" });
+        setRawReviews(res.items);
+        void refreshReviewSummaries();
+      } catch (err) {
+        showToast(`Failed to resolve comment: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [refreshReviewSummaries, showToast]
+  );
+
+  const handleReopenReviewItem = useCallback(
+    async (item: ResolvedReviewItem) => {
+      const cur = activeDocRef.current;
+      if (!cur) return;
+      try {
+        const res = await api.updateReviewItem(cur.path, item.id, { status: "open" });
+        setRawReviews(res.items);
+        void refreshReviewSummaries();
+      } catch (err) {
+        showToast(`Failed to reopen item: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [refreshReviewSummaries, showToast]
+  );
+
+  const handleDeleteReviewItem = useCallback(
+    async (item: ResolvedReviewItem) => {
+      const cur = activeDocRef.current;
+      if (!cur) return;
+      try {
+        const res = await api.deleteReviewItem(cur.path, item.id);
+        setRawReviews(res.items);
+        if (selectedReviewId === item.id) setSelectedReviewId(null);
+        void refreshReviewSummaries();
+      } catch (err) {
+        showToast(`Failed to delete item: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [refreshReviewSummaries, selectedReviewId, showToast]
+  );
+
+  const handleReplyReviewItem = useCallback(
+    async (item: ResolvedReviewItem, text: string) => {
+      const cur = activeDocRef.current;
+      if (!cur) return;
+      try {
+        const res = await api.addReviewReply(cur.path, item.id, text, "Liam");
+        setRawReviews(res.items);
+      } catch (err) {
+        showToast(`Failed to add reply: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [showToast]
+  );
+
+  const handleCreateReviewComment = useCallback(
+    async (input: CreateReviewItemInput) => {
+      const cur = activeDocRef.current;
+      if (!cur) return;
+      try {
+        const res = await api.addReviewItems(cur.path, [input]);
+        setRawReviews(res.items);
+        if (res.created[0]) setSelectedReviewId(res.created[0].id);
+        void refreshReviewSummaries();
+        showToast("Added comment");
+      } catch (err) {
+        showToast(`Failed to add comment: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [refreshReviewSummaries, showToast]
+  );
+
+  const handleClearResolvedReviews = useCallback(async () => {
+    const cur = activeDocRef.current;
+    if (!cur) return;
+    try {
+      const res = await api.clearResolvedReviews(cur.path);
+      setRawReviews(res.items);
+      void refreshReviewSummaries();
+      showToast("Cleared resolved review items");
+    } catch (err) {
+      showToast(`Failed to clear resolved items: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [refreshReviewSummaries, showToast]);
+
   const handleNavigateFromPreview = useCallback(
     (blogPath: string) => {
       const normalized = blogPath.replace(/\/?$/, "/");
@@ -593,11 +844,15 @@ export const App: React.FC = () => {
           files={files}
           activePath={activeDoc?.path ?? null}
           dirtyPath={dirty ? activeDoc?.path ?? null : null}
+          reviewSummaries={reviewSummaries}
           onSelect={(p) => {
             if (dirty && !confirm("You have unsaved changes. Switch files anyway?")) return;
             void openFile(p);
           }}
-          onRefresh={() => void refreshFiles()}
+          onRefresh={() => {
+            void refreshFiles();
+            void refreshReviewSummaries();
+          }}
           onCreatePage={handleCreatePage}
         />
 
@@ -610,6 +865,9 @@ export const App: React.FC = () => {
             saving={saving}
             autoSave={autoSave}
             lints={lints}
+            reviews={resolvedReviews}
+            selectedReviewId={selectedReviewId}
+            showReviewOverlays={showReviewOverlays}
             style={{ width: `${splitPercent}%` }}
             onChange={setContent}
             onSave={() => void handleSave()}
@@ -629,6 +887,12 @@ export const App: React.FC = () => {
             onApplyLintFix={handleApplyLintFix}
             onAddWord={handleAddWord}
             onIgnoreLint={handleIgnoreLint}
+            onSelectReview={handleSelectReviewFromEditor}
+            onAcceptReviewSuggestion={(item, replacement) =>
+              void handleAcceptReviewSuggestion(item, replacement)
+            }
+            onRejectReviewSuggestion={(item) => void handleRejectReviewSuggestion(item)}
+            onResolveReviewComment={(item) => void handleResolveReviewComment(item)}
             onPasteImage={handlePasteImage}
             onUndoPastedImage={handleUndoPastedImage}
             onRedoPastedImage={handleRedoPastedImage}
@@ -680,6 +944,20 @@ export const App: React.FC = () => {
                   </span>
                 </button>
                 <button
+                  className={`tab-btn ${rightTab === "reviews" ? "active" : ""}`}
+                  onClick={() => setRightTab("reviews")}
+                >
+                  <MessageSquareText size={13} />
+                  Reviews
+                  <span
+                    className={`badge-count ${
+                      openHighReviewCount > 0 ? "err" : openReviewCount > 0 ? "warn" : ""
+                    }`}
+                  >
+                    {openReviewCount}
+                  </span>
+                </button>
+                <button
                   className={`tab-btn ${rightTab === "media" ? "active" : ""}`}
                   onClick={() => setRightTab("media")}
                 >
@@ -721,6 +999,31 @@ export const App: React.FC = () => {
               />
             )}
 
+            {rightTab === "reviews" && (
+              <ReviewsPanel
+                docPath={activeDoc?.path ?? null}
+                items={resolvedReviews}
+                loading={reviewsLoading}
+                selectedId={selectedReviewId}
+                showOverlays={showReviewOverlays}
+                onToggleOverlays={handleToggleReviewOverlays}
+                onRefresh={() => {
+                  if (activeDoc) void refreshDocReviews(activeDoc.path);
+                  void refreshReviewSummaries();
+                }}
+                onSelect={handleSelectReviewCard}
+                onAcceptSuggestion={handleAcceptReviewSuggestion}
+                onRejectSuggestion={handleRejectReviewSuggestion}
+                onResolveComment={handleResolveReviewComment}
+                onReopenItem={handleReopenReviewItem}
+                onDeleteItem={handleDeleteReviewItem}
+                onReply={handleReplyReviewItem}
+                onCreateComment={handleCreateReviewComment}
+                onClearResolved={handleClearResolvedReviews}
+                getEditorSelectionAnchor={() => editorRef.current?.getSelectionAnchor() ?? null}
+              />
+            )}
+
             {rightTab === "media" && (
               <MediaPanel
                 inventory={mediaInventory}
@@ -744,6 +1047,7 @@ export const App: React.FC = () => {
             showToast("Settings saved");
             void refreshFiles();
             void refreshMedia();
+            void refreshReviewSummaries();
           }}
           onClose={() => setShowSettings(false)}
         />

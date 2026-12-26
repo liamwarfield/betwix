@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ConfigUpdatePayload } from "../shared/types";
+import type { ConfigUpdatePayload, CreateReviewItemInput, ReviewAnchor, ReviewItemStatus, ReviewSeverity } from "../shared/types";
 import {
   createBlogPage,
   deleteLocalImageAsset,
@@ -40,6 +40,15 @@ import {
 import { TwylaManager } from "./twyla";
 import { BlogFileWatcher } from "./watcher";
 import { threeWayMergeText } from "./merge";
+import {
+  addReviewItems,
+  addReviewReply,
+  clearResolvedReviews,
+  deleteReviewItem,
+  getDocumentReviews,
+  listReviewSummaries,
+  updateReviewItem,
+} from "./reviews";
 import {
   commitAndPushBlog,
   getGitStatus,
@@ -225,6 +234,70 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const res = restoreLocalImageAsset(cfg, localPath, bytes);
       return json({ ok: true, ...res });
+    }
+
+    // --- Agent Reviews (Comments & Suggested Changes) ---
+    if (pathname === "/api/reviews/summary" && method === "GET") {
+      return json({ summaries: listReviewSummaries(cfg) });
+    }
+    if (pathname === "/api/reviews" && method === "GET") {
+      const relPath = url.searchParams.get("path");
+      if (!relPath) return errorJson("Missing path parameter", 400);
+      return json(getDocumentReviews(cfg, relPath));
+    }
+    if (pathname === "/api/reviews" && method === "POST") {
+      const body = await readJsonBody<{
+        path: string;
+        item?: CreateReviewItemInput;
+        items?: CreateReviewItemInput[];
+      }>(req);
+      if (!body.path) return errorJson("Missing path", 400);
+      const list = Array.isArray(body.items)
+        ? body.items
+        : body.item
+          ? [body.item]
+          : [];
+      if (list.length === 0) return errorJson("Missing item or items array", 400);
+      return json(addReviewItems(cfg, body.path, list), 201);
+    }
+    if (pathname === "/api/reviews/item" && method === "PATCH") {
+      const body = await readJsonBody<{
+        path: string;
+        id: string;
+        status?: ReviewItemStatus;
+        comment?: string;
+        title?: string;
+        category?: string;
+        severity?: ReviewSeverity;
+        replacement?: string;
+        alternatives?: string[];
+        anchor?: ReviewAnchor | null;
+        appliedReplacement?: string;
+      }>(req);
+      if (!body.path || !body.id) return errorJson("Missing path or id", 400);
+      return json(updateReviewItem(cfg, body.path, body.id, body));
+    }
+    if (pathname === "/api/reviews/reply" && method === "POST") {
+      const body = await readJsonBody<{
+        path: string;
+        id: string;
+        author?: string;
+        text: string;
+      }>(req);
+      if (!body.path || !body.id || typeof body.text !== "string") {
+        return errorJson("Missing path, id, or text", 400);
+      }
+      return json(addReviewReply(cfg, body.path, body.id, { author: body.author, text: body.text }));
+    }
+    if (pathname === "/api/reviews/item" && method === "DELETE") {
+      const body = await readJsonBody<{ path: string; id: string }>(req);
+      if (!body.path || !body.id) return errorJson("Missing path or id", 400);
+      return json(deleteReviewItem(cfg, body.path, body.id));
+    }
+    if (pathname === "/api/reviews/clear-resolved" && method === "POST") {
+      const body = await readJsonBody<{ path: string }>(req);
+      if (!body.path) return errorJson("Missing path", 400);
+      return json(clearResolvedReviews(cfg, body.path));
     }
 
     // --- Grammar & Spellcheck ---

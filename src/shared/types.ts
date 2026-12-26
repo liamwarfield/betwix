@@ -197,7 +197,118 @@ export interface ThreeWayMergeResult {
 }
 
 export interface FileWatchEvent {
-  type: "file_changed" | "files_list_changed";
+  type: "file_changed" | "files_list_changed" | "reviews_changed";
   path?: string;
   mtimeMs?: number;
+}
+
+export type ReviewItemKind = "comment" | "suggestion";
+
+export type ReviewItemStatus = "open" | "accepted" | "rejected" | "resolved";
+
+export type ReviewSeverity = "high" | "normal" | "low";
+
+export type ReviewCategory =
+  | "overall"
+  | "structure"
+  | "clarity"
+  | "factual"
+  | "grammar"
+  | "spelling"
+  | "punctuation"
+  | "word-choice"
+  | "style"
+  | "consistency"
+  | "pre-publish"
+  | "general"
+  | (string & {});
+
+export interface ReviewAnchor {
+  /** Exact text in the document to highlight / replace. */
+  quote: string;
+  /** Optional short text immediately before `quote` to disambiguate duplicate occurrences. */
+  before?: string;
+  /** Optional short text immediately after `quote` to disambiguate duplicate occurrences. */
+  after?: string;
+  /** Optional 1-based line number hint to prefer the closest match when `quote` repeats. */
+  lineHint?: number;
+}
+
+export interface ReviewReply {
+  id: string;
+  author: string;
+  text: string;
+  createdAt: string;
+}
+
+export interface ReviewItem {
+  id: string;
+  kind: ReviewItemKind;
+  status: ReviewItemStatus;
+  author: string;
+  title?: string;
+  comment: string;
+  category?: ReviewCategory;
+  severity?: ReviewSeverity;
+  /** Text span anchor, or null for document-level ("overall") comments. */
+  anchor: ReviewAnchor | null;
+  /** For `kind === "suggestion"`: primary replacement text ("" means delete `anchor.quote`). */
+  replacement?: string;
+  /** For `kind === "suggestion"`: optional alternative replacement choices. */
+  alternatives?: string[];
+  createdAt: string;
+  updatedAt?: string;
+  resolvedAt?: string;
+  appliedReplacement?: string;
+  replies: ReviewReply[];
+}
+
+export interface DocumentReviewFile {
+  version: 1;
+  documentPath: string;
+  items: ReviewItem[];
+}
+
+export interface ResolvedReviewAnchor {
+  from: number;
+  to: number;
+  line: number;
+  endLine: number;
+  matchedText: string;
+  matchType: "exact" | "whitespace";
+  contextBefore: string;
+  contextAfter: string;
+}
+
+export interface ResolvedReviewItem extends ReviewItem {
+  resolvedAnchor: ResolvedReviewAnchor | null;
+  outdated: boolean;
+}
+
+export interface DocumentReviewsResponse {
+  documentPath: string;
+  reviewFilePath: string;
+  items: ResolvedReviewItem[];
+}
+
+export interface DocumentReviewsSummary {
+  documentPath: string;
+  open: number;
+  suggestions: number;
+  comments: number;
+  high: number;
+  resolved: number;
+}
+
+export interface CreateReviewItemInput {
+  id?: string;
+  kind: ReviewItemKind;
+  author?: string;
+  title?: string;
+  comment: string;
+  category?: ReviewCategory;
+  severity?: ReviewSeverity;
+  anchor?: ReviewAnchor | null;
+  replacement?: string;
+  alternatives?: string[];
 }
