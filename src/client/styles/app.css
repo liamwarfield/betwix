@@ -1494,6 +1494,8 @@ button {
   border-radius: 5px;
   white-space: pre-wrap;
   word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
 }
 
 .cm-review-tooltip-diff .diff-del {
@@ -1672,12 +1674,20 @@ button {
 }
 
 .review-card:hover {
-  border-color: var(--border-strong);
-  border-left-color: inherit;
+  border-top-color: var(--border-strong);
+  border-right-color: var(--border-strong);
+  border-bottom-color: var(--border-strong);
+}
+
+.review-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .review-card.is-selected {
-  border-color: rgba(76, 149, 240, 0.6);
+  border-top-color: rgba(76, 149, 240, 0.6);
+  border-right-color: rgba(76, 149, 240, 0.6);
+  border-bottom-color: rgba(76, 149, 240, 0.6);
   background: rgba(76, 149, 240, 0.08);
 }
 
@@ -1687,6 +1697,10 @@ button {
 
 .review-card.is-comment.is-selected {
   border-left-color: var(--amber);
+}
+
+.review-card.is-doc-level.is-selected {
+  border-left-color: var(--purple);
 }
 
 .review-card-header {

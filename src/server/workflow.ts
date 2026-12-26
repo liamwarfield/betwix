@@ -155,7 +155,7 @@ export async function commitAndPushBlog(
       durationMs: 0,
     };
   }
-  const add = await execCmd(["git", "add", "-A"], cfg.blogRoot, {
+  const add = await execCmd(["git", "add", "-A", "--", ".", ":!.betwix"], cfg.blogRoot, {
     extraEnv: NON_INTERACTIVE_GIT_ENV,
   });
   if (!add.ok) return add;

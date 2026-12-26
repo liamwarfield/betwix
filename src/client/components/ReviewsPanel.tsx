@@ -29,19 +29,22 @@ import { computeInlineDiff } from "../../shared/reviewAnchor";
 interface ReviewsPanelProps {
   docPath: string | null;
   items: ResolvedReviewItem[];
+  parseError?: string;
+  mergeActive?: boolean;
   loading: boolean;
   selectedId: string | null;
+  selectionNonce?: number;
   showOverlays: boolean;
   onToggleOverlays: () => void;
   onRefresh: () => void;
-  onSelect: (item: ResolvedReviewItem) => void;
+  onSelect: (item: ResolvedReviewItem, opts?: { focusEditor?: boolean }) => void;
   onAcceptSuggestion: (item: ResolvedReviewItem, replacementText: string) => Promise<void>;
   onRejectSuggestion: (item: ResolvedReviewItem) => Promise<void>;
   onResolveComment: (item: ResolvedReviewItem) => Promise<void>;
   onReopenItem: (item: ResolvedReviewItem) => Promise<void>;
   onDeleteItem: (item: ResolvedReviewItem) => Promise<void>;
-  onReply: (item: ResolvedReviewItem, text: string) => Promise<void>;
-  onCreateComment: (input: CreateReviewItemInput) => Promise<void>;
+  onReply: (item: ResolvedReviewItem, text: string) => Promise<boolean>;
+  onCreateComment: (input: CreateReviewItemInput) => Promise<boolean>;
   onClearResolved: () => Promise<void>;
   getEditorSelectionAnchor: () => ReviewAnchor | null;
 }
@@ -129,8 +132,11 @@ function truncateQuote(quote: string, maxLen = 170): string {
 export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
   docPath,
   items,
+  parseError,
+  mergeActive = false,
   loading,
   selectedId,
+  selectionNonce = 0,
   showOverlays,
   onToggleOverlays,
   onRefresh,
@@ -163,14 +169,50 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
 
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
-  // Scroll selected review card into view
+  // Reset composer/reply drafts if docPath changes
+  useEffect(() => {
+    setShowComposer(false);
+    setComposerAnchor(null);
+    setComposerTitle("");
+    setComposerBody("");
+    setReplyOpenId(null);
+    setReplyDrafts({});
+  }, [docPath]);
+
+  // Ensure a card opened explicitly from the editor isn't hidden by active filters
+  useEffect(() => {
+    if (!selectedId || selectionNonce === 0) return;
+    const target = items.find((i) => i.id === selectedId);
+    if (!target) return;
+    if (statusFilter === "open" && target.status !== "open") {
+      setStatusFilter("all");
+    } else if (statusFilter === "resolved" && target.status === "open") {
+      setStatusFilter("open");
+    }
+    if (
+      (kindFilter === "suggestion" && target.kind !== "suggestion") ||
+      (kindFilter === "comment" && target.kind !== "comment") ||
+      (kindFilter === "high" && target.severity !== "high")
+    ) {
+      setKindFilter("all");
+    }
+    if (categoryFilter !== "all" && target.category !== categoryFilter) {
+      setCategoryFilter("all");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectionNonce]);
+
+  // Scroll selected review card into view (runs on selectedId OR repeated Open in Reviews)
   useEffect(() => {
     if (!selectedId) return;
-    const el = cardRefs.current.get(selectedId);
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
-  }, [selectedId]);
+    const raf = requestAnimationFrame(() => {
+      const el = cardRefs.current.get(selectedId);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [selectedId, selectionNonce, statusFilter, kindFilter, categoryFilter]);
 
   const counts = useMemo(() => {
     let open = 0;
@@ -264,7 +306,7 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
           ? (curIdx + 1) % navigableItems.length
           : (curIdx - 1 + navigableItems.length) % navigableItems.length;
     }
-    onSelect(navigableItems[nextIdx]);
+    onSelect(navigableItems[nextIdx], { focusEditor: false });
   };
 
   const openNewCommentComposer = () => {
@@ -280,7 +322,7 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
     if (!composerBody.trim()) return;
     setComposerSubmitting(true);
     try {
-      await onCreateComment({
+      const ok = await onCreateComment({
         kind: "comment",
         author: "Liam",
         title: composerTitle.trim() || undefined,
@@ -289,11 +331,13 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
         severity: "normal",
         anchor: composerAnchor,
       });
-      setShowComposer(false);
-      setComposerAnchor(null);
-      setComposerTitle("");
-      setComposerBody("");
-      setStatusFilter("open");
+      if (ok) {
+        setShowComposer(false);
+        setComposerAnchor(null);
+        setComposerTitle("");
+        setComposerBody("");
+        setStatusFilter("open");
+      }
     } finally {
       setComposerSubmitting(false);
     }
@@ -304,8 +348,10 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
     if (!draft) return;
     setBusyId(item.id);
     try {
-      await onReply(item, draft);
-      setReplyDrafts((prev) => ({ ...prev, [item.id]: "" }));
+      const ok = await onReply(item, draft);
+      if (ok) {
+        setReplyDrafts((prev) => ({ ...prev, [item.id]: "" }));
+      }
     } finally {
       setBusyId(null);
     }
@@ -325,6 +371,7 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
     const isBusy = busyId === item.id;
     const isOpen = item.status === "open";
     const isSuggestion = item.kind === "suggestion";
+    const hasValidReplacement = isSuggestion && typeof item.replacement === "string";
     const isDocLevel = !item.anchor || !item.anchor.quote;
     const replyOpen = replyOpenId === item.id;
     const lineLabel = item.resolvedAnchor
@@ -354,7 +401,15 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
         className={`review-card ${isSuggestion ? "is-suggestion" : "is-comment"} ${
           isDocLevel ? "is-doc-level" : ""
         } ${isSelected ? "is-selected" : ""} ${!isOpen ? "is-closed" : ""}`}
+        tabIndex={0}
         onClick={() => onSelect(item)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onSelect(item);
+          }
+        }}
       >
         <div className="review-card-header">
           <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap", minWidth: 0 }}>
@@ -415,23 +470,35 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
 
         {item.title && <div className="review-card-title">{item.title}</div>}
 
-        {/* Outdated notice */}
+        {/* Outdated or malformed notice */}
         {item.outdated && isOpen && (
           <div className="review-outdated-note">
             <AlertCircle size={12} />
             <span>Outdated — quoted text no longer matches current document</span>
           </div>
         )}
+        {isOpen && item.resolvedAnchor?.ambiguous && (
+          <div className="review-outdated-note">
+            <AlertCircle size={12} />
+            <span>Ambiguous anchor — quote appears multiple times without context hints</span>
+          </div>
+        )}
+        {isOpen && isSuggestion && !hasValidReplacement && (
+          <div className="review-outdated-note">
+            <AlertCircle size={12} />
+            <span>Missing replacement text in review JSON — cannot auto-apply</span>
+          </div>
+        )}
 
         {/* Suggestion inline diff */}
-        {isSuggestion && item.anchor?.quote && (
+        {hasValidReplacement && item.anchor?.quote && (
           <div className="review-diff-box">
             {item.resolvedAnchor?.contextBefore && (
               <span className="review-diff-ctx">…{item.resolvedAnchor.contextBefore}</span>
             )}
             {computeInlineDiff(
               item.resolvedAnchor?.matchedText ?? item.anchor.quote,
-              item.replacement ?? ""
+              item.replacement!
             ).map((seg, idx) => (
               <span
                 key={idx}
@@ -449,14 +516,14 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
             {item.resolvedAnchor?.contextAfter && (
               <span className="review-diff-ctx">{item.resolvedAnchor.contextAfter}…</span>
             )}
-            {(item.replacement ?? "") === "" && (
+            {item.replacement === "" && (
               <span className="review-del-chip">delete</span>
             )}
           </div>
         )}
 
         {/* Alternative suggestions list */}
-        {isSuggestion && item.alternatives && item.alternatives.length > 0 && isOpen && (
+        {hasValidReplacement && item.alternatives && item.alternatives.length > 0 && isOpen && (
           <div className="review-alts-note">
             <span style={{ color: "var(--muted)", fontSize: 11 }}>Alternatives:</span>
             {item.alternatives.map((alt, i) => (
@@ -467,8 +534,8 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
           </div>
         )}
 
-        {/* Comment anchored quote */}
-        {!isSuggestion && item.anchor?.quote && (
+        {/* Comment anchored quote (or malformed suggestion missing replacement) */}
+        {(!isSuggestion || !hasValidReplacement) && item.anchor?.quote && (
           <div className="review-quote-box">“{truncateQuote(item.anchor.quote)}”</div>
         )}
 
@@ -494,36 +561,46 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
         <div className="review-actions" onClick={(e) => e.stopPropagation()}>
           {isOpen && isSuggestion && (
             <>
-              <button
-                className="btn btn-sm btn-review-accept"
-                disabled={isBusy || item.outdated || !item.resolvedAnchor}
-                title={
-                  item.outdated
-                    ? "Cannot auto-apply: quoted text changed in document"
-                    : "Apply this suggested edit (Ctrl+Z to undo)"
-                }
-                onClick={() =>
-                  void runAction(item.id, () => onAcceptSuggestion(item, item.replacement ?? ""))
-                }
-              >
-                <Check size={12} />
-                {(item.replacement ?? "") === "" ? "Accept Deletion" : "Accept"}
-              </button>
+              {hasValidReplacement && (
+                <>
+                  <button
+                    className="btn btn-sm btn-review-accept"
+                    disabled={isBusy || mergeActive || item.outdated || !item.resolvedAnchor}
+                    title={
+                      mergeActive
+                        ? "Resolve inline merge conflicts before accepting suggestions"
+                        : item.outdated
+                          ? "Cannot auto-apply: quoted text changed in document"
+                          : "Apply this suggested edit (Ctrl+Z to undo & reopen)"
+                    }
+                    onClick={() =>
+                      void runAction(item.id, () => onAcceptSuggestion(item, item.replacement!))
+                    }
+                  >
+                    <Check size={12} />
+                    {item.replacement === "" ? "Accept Deletion" : "Accept"}
+                  </button>
 
-              {item.alternatives?.map((alt, idx) => (
-                <button
-                  key={idx}
-                  className="btn btn-sm"
-                  disabled={isBusy || item.outdated || !item.resolvedAnchor}
-                  title={`Apply alternative replacement: "${alt}"`}
-                  onClick={() =>
-                    void runAction(item.id, () => onAcceptSuggestion(item, alt))
-                  }
-                >
-                  <Check size={11} />
-                  {alt.length > 26 ? `“${alt.slice(0, 23)}…”` : `“${alt}”`}
-                </button>
-              ))}
+                  {item.alternatives?.map((alt, idx) => (
+                    <button
+                      key={idx}
+                      className="btn btn-sm"
+                      disabled={isBusy || mergeActive || item.outdated || !item.resolvedAnchor}
+                      title={
+                        mergeActive
+                          ? "Resolve inline merge conflicts before accepting suggestions"
+                          : `Apply alternative replacement: "${alt}"`
+                      }
+                      onClick={() =>
+                        void runAction(item.id, () => onAcceptSuggestion(item, alt))
+                      }
+                    >
+                      <Check size={11} />
+                      {alt.length > 26 ? `“${alt.slice(0, 23)}…”` : `“${alt}”`}
+                    </button>
+                  ))}
+                </>
+              )}
 
               <button
                 className="btn btn-sm btn-ghost"
@@ -762,6 +839,27 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
           </span>
         </div>
 
+        {parseError && (
+          <div className="callout err" style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+            <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+            <div>
+              <strong>Could not parse review file</strong>
+              <div style={{ marginTop: 3, fontSize: 11.5 }}>{parseError}</div>
+              <div style={{ marginTop: 3, fontSize: 11, opacity: 0.85 }}>
+                Mutations are paused to protect the file from data loss. Fix the JSON syntax and
+                click Refresh.
+              </div>
+            </div>
+          </div>
+        )}
+
+        {mergeActive && (
+          <div className="callout warn" style={{ fontSize: 11.5 }}>
+            Inline merge is active — review overlays and Accept buttons are paused until merge
+            conflicts are resolved.
+          </div>
+        )}
+
         {/* New comment composer */}
         {showComposer && (
           <form className="review-composer" onSubmit={handleSubmitComment}>
@@ -830,7 +928,7 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
         )}
 
         {/* Empty states */}
-        {filtered.length === 0 && !loading && !showComposer && (
+        {!parseError && filtered.length === 0 && !loading && !showComposer && (
           <div className="callout ok" style={{ display: "flex", alignItems: "flex-start", gap: 9 }}>
             <Sparkles size={15} style={{ flexShrink: 0, marginTop: 1 }} />
             <div>

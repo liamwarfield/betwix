@@ -6,14 +6,18 @@ import { docPathFromReviewRelPath, REVIEWS_DIR_REL } from "./reviews";
 const WATCHED_ROOTS = ["content", "templates", "sass", "scripts"];
 const WATCHED_EXTS = new Set([".typ", ".scss", ".sass", ".css", ".ts", ".js", ".json", ".py"]);
 
+interface WatchedDirEntry {
+  watcher: fs.FSWatcher;
+  ino: number;
+}
+
 /**
  * Watches the blog repository's source directories (and `.betwix/reviews/`) for
  * external edits (e.g. from AI agents or another editor) and emits debounced
  * `FileWatchEvent` notifications to SSE clients.
  */
 export class BlogFileWatcher {
-  private watchers: fs.FSWatcher[] = [];
-  private watchedDirs = new Set<string>();
+  private watchedDirs = new Map<string, WatchedDirEntry>();
   private listeners = new Set<(ev: FileWatchEvent) => void>();
   private debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private blogRoot = "";
@@ -46,16 +50,49 @@ export class BlogFileWatcher {
     this.watchReviewRootLifecycle();
   }
 
+  private evictDir(dir: string): void {
+    const resolved = path.resolve(dir);
+    const entry = this.watchedDirs.get(resolved);
+    if (!entry) return;
+    this.watchedDirs.delete(resolved);
+    try {
+      entry.watcher.close();
+    } catch {
+      // ignore
+    }
+  }
+
   /**
-   * Watch `.betwix/reviews/` even if `.betwix` doesn't exist yet when Betwix boots.
+   * Close and evict any watched directory under `parentDir` that no longer exists
+   * or whose inode changed (e.g. deleted and recreated).
+   */
+  private pruneDeadSubdirs(parentDir: string): void {
+    const prefix = path.resolve(parentDir) + path.sep;
+    for (const [dir, entry] of Array.from(this.watchedDirs.entries())) {
+      if (dir !== path.resolve(parentDir) && !dir.startsWith(prefix)) continue;
+      try {
+        const st = fs.statSync(dir);
+        if (!st.isDirectory() || st.ino !== entry.ino) {
+          this.evictDir(dir);
+        }
+      } catch {
+        this.evictDir(dir);
+      }
+    }
+  }
+
+  /**
+   * Watch `.betwix/reviews/` even if `.betwix` doesn't exist yet when Betwix boots,
+   * and recover cleanly if `.betwix/reviews/` or its subdirectories are deleted and recreated.
    */
   private watchReviewRootLifecycle(): void {
     const betwixDir = path.join(this.blogRoot, ".betwix");
     const reviewsDir = path.join(this.blogRoot, REVIEWS_DIR_REL);
 
-    // Watch blog root for creation of `.betwix`
-    this.addSingleWatcher(this.blogRoot, (_eventType, filename) => {
-      if (String(filename ?? "") === ".betwix" && fs.existsSync(betwixDir)) {
+    this.attachDirWatcher(this.blogRoot, (_eventType, filename) => {
+      if (String(filename ?? "") !== ".betwix") return;
+      this.pruneDeadSubdirs(betwixDir);
+      if (fs.existsSync(betwixDir)) {
         this.watchBetwixDir(betwixDir, reviewsDir);
         if (fs.existsSync(reviewsDir)) {
           this.watchReviewsTree(reviewsDir);
@@ -73,8 +110,10 @@ export class BlogFileWatcher {
   }
 
   private watchBetwixDir(betwixDir: string, reviewsDir: string): void {
-    this.addSingleWatcher(betwixDir, (_eventType, filename) => {
-      if (String(filename ?? "") === "reviews" && fs.existsSync(reviewsDir)) {
+    this.attachDirWatcher(betwixDir, (_eventType, filename) => {
+      if (String(filename ?? "") !== "reviews") return;
+      this.pruneDeadSubdirs(reviewsDir);
+      if (fs.existsSync(reviewsDir)) {
         this.watchReviewsTree(reviewsDir);
         this.scheduleEmit("__reviews__", { type: "reviews_changed" });
       }
@@ -82,16 +121,20 @@ export class BlogFileWatcher {
   }
 
   private watchReviewsTree(dir: string): void {
-    this.addSingleWatcher(dir, (eventType, filename) => {
+    this.attachDirWatcher(dir, (eventType, filename) => {
       if (!filename) return;
       const nameStr = String(filename);
+      // Ignore atomic temp files (`.foo.json.<pid>.<rand>.tmp`)
+      if (nameStr.startsWith(".")) return;
+
       const abs = path.join(dir, nameStr);
       const rel = path.relative(this.blogRoot, abs).replace(/\\/g, "/");
+
+      this.pruneDeadSubdirs(dir);
 
       try {
         if (fs.existsSync(abs) && fs.statSync(abs).isDirectory()) {
           this.watchReviewsTree(abs);
-          // Scan newly created subdir in case a review file was written inside before the watcher attached
           this.scheduleEmit("__reviews__", { type: "reviews_changed" });
           return;
         }
@@ -99,7 +142,13 @@ export class BlogFileWatcher {
         // ignore transient stat error
       }
 
-      if (!nameStr.endsWith(".json")) return;
+      if (!nameStr.endsWith(".json")) {
+        if (eventType === "rename") {
+          this.scanReviewSubdirs(dir);
+        }
+        return;
+      }
+
       const docPath = docPathFromReviewRelPath(rel);
       const key = docPath ? `review:${docPath}` : "__reviews__";
       let mtimeMs: number | undefined;
@@ -114,7 +163,6 @@ export class BlogFileWatcher {
         mtimeMs,
       });
 
-      // Keep watching any sibling subdir that may have just appeared
       if (eventType === "rename") {
         this.scanReviewSubdirs(dir);
       }
@@ -135,31 +183,48 @@ export class BlogFileWatcher {
     }
   }
 
-  private addSingleWatcher(
+  private attachDirWatcher(
     dir: string,
     handler: (eventType: string, filename: string | Buffer | null) => void
   ): void {
     const resolved = path.resolve(dir);
-    if (this.watchedDirs.has(resolved)) return;
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolved);
+      if (!stat.isDirectory()) return;
+    } catch {
+      this.evictDir(resolved);
+      return;
+    }
+
+    const existing = this.watchedDirs.get(resolved);
+    if (existing) {
+      if (existing.ino === stat.ino) return;
+      // Directory was deleted and recreated with a new inode -> replace stale watcher
+      this.evictDir(resolved);
+    }
+
     try {
       const watcher = fs.watch(resolved, { persistent: false }, handler);
-      this.watchedDirs.add(resolved);
-      this.watchers.push(watcher);
+      watcher.on("error", () => {
+        this.evictDir(resolved);
+      });
+      this.watchedDirs.set(resolved, { watcher, ino: stat.ino });
     } catch {
       // ignore unwatched dir errors
     }
   }
 
   private watchDirectoryTree(dir: string): void {
-    // Watch this directory and any existing subdirectories (reliable on Linux even if recursive fails)
-    this.addSingleWatcher(dir, (eventType, filename) => {
+    this.attachDirWatcher(dir, (eventType, filename) => {
       if (!filename) return;
       const nameStr = String(filename);
       if (nameStr.startsWith(".")) return;
       const abs = path.join(dir, nameStr);
       const rel = path.relative(this.blogRoot, abs).replace(/\\/g, "/");
 
-      // If a new subdirectory was created (e.g. content/new-section/), start watching it too
+      this.pruneDeadSubdirs(dir);
+
       if (eventType === "rename" && fs.existsSync(abs) && fs.statSync(abs).isDirectory()) {
         this.watchDirectoryTree(abs);
         this.scheduleEmit("__list__", { type: "files_list_changed" });
@@ -211,14 +276,13 @@ export class BlogFileWatcher {
   stop(): void {
     for (const t of this.debounceTimers.values()) clearTimeout(t);
     this.debounceTimers.clear();
-    for (const w of this.watchers) {
+    for (const entry of this.watchedDirs.values()) {
       try {
-        w.close();
+        entry.watcher.close();
       } catch {
         // ignore
       }
     }
-    this.watchers = [];
     this.watchedDirs.clear();
   }
 }

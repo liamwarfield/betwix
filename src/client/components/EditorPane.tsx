@@ -8,7 +8,15 @@ import {
   keymap,
   lineNumbers,
 } from "@codemirror/view";
-import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from "@codemirror/commands";
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentWithTab,
+  invertedEffects,
+  isolateHistory,
+  undo,
+} from "@codemirror/commands";
 import { search, searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { setDiagnostics, type Diagnostic } from "@codemirror/lint";
 import {
@@ -38,8 +46,16 @@ import {
 } from "../reviewDecorations";
 
 export interface EditorHandle {
-  scrollToRange: (from: number, to: number) => void;
+  scrollToRange: (from: number, to: number, focus?: boolean) => void;
   applyReplacement: (from: number, to: number, insert: string, isolateUndo?: boolean) => void;
+  applyReviewSuggestion: (
+    from: number,
+    to: number,
+    insert: string,
+    meta: { id: string; docPath: string }
+  ) => void;
+  undoLastEdit: () => void;
+  getDocText: () => string;
   insertAtCursor: (text: string) => void;
   replaceAllContent: (nextContent: string) => void;
   scrollToConflict: (dir: "first" | "next" | "prev") => void;
@@ -70,6 +86,8 @@ interface EditorPaneProps {
   onAcceptReviewSuggestion: (item: ResolvedReviewItem, replacementText: string) => void;
   onRejectReviewSuggestion: (item: ResolvedReviewItem) => void;
   onResolveReviewComment: (item: ResolvedReviewItem) => void;
+  onUndoAcceptedSuggestion: (id: string, docPath: string) => void;
+  onRedoAcceptedSuggestion: (id: string, docPath: string, appliedReplacement: string) => void;
   onPasteImage: (
     file: File
   ) => Promise<{ localPath: string; typstPath: string; typstSnippet: string } | null>;
@@ -102,6 +120,12 @@ const SNIPPETS: Array<{ label: string; insert: string }> = [
 ];
 
 const setPathEffect = StateEffect.define<string>();
+const acceptedSuggestionEffect = StateEffect.define<{
+  id: string;
+  docPath: string;
+  appliedReplacement: string;
+  phase: "apply" | "undo" | "redo";
+}>();
 const pathField = StateField.define<string>({
   create: () => "",
   update(val, tr) {
@@ -135,6 +159,8 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       onAcceptReviewSuggestion,
       onRejectReviewSuggestion,
       onResolveReviewComment,
+      onUndoAcceptedSuggestion,
+      onRedoAcceptedSuggestion,
       onPasteImage,
       onUndoPastedImage,
       onRedoPastedImage,
@@ -171,6 +197,8 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       onReject: onRejectReviewSuggestion,
       onResolve: onResolveReviewComment,
     });
+    const onUndoAcceptedSuggestionRef = useRef(onUndoAcceptedSuggestion);
+    const onRedoAcceptedSuggestionRef = useRef(onRedoAcceptedSuggestion);
     const pastedImagesRef = useRef<
       Map<string, { localPath: string; typstPath: string; file: File; deleted: boolean }>
     >(new Map());
@@ -185,6 +213,8 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
     onUndoPastedImageRef.current = onUndoPastedImage;
     onRedoPastedImageRef.current = onRedoPastedImage;
     onConflictCountChangeRef.current = onConflictCountChange;
+    onUndoAcceptedSuggestionRef.current = onUndoAcceptedSuggestion;
+    onRedoAcceptedSuggestionRef.current = onRedoAcceptedSuggestion;
     reviewCallbacksRef.current = {
       onSelect: onSelectReview,
       onAccept: onAcceptReviewSuggestion,
@@ -282,6 +312,21 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           highlightActiveLine(),
           drawSelection(),
           history(),
+          invertedEffects.of((tr) => {
+            const out: StateEffect<unknown>[] = [];
+            for (const e of tr.effects) {
+              if (e.is(acceptedSuggestionEffect)) {
+                const nextPhase = e.value.phase === "undo" ? "redo" : "undo";
+                out.push(
+                  acceptedSuggestionEffect.of({
+                    ...e.value,
+                    phase: nextPhase,
+                  })
+                );
+              }
+            }
+            return out;
+          }),
           search({ top: true }),
           highlightSelectionMatches(),
           EditorView.lineWrapping,
@@ -311,6 +356,22 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
             if (update.docChanged && !suppressChangeRef.current) {
               const nextText = update.state.doc.toString();
               onChangeRef.current(nextText);
+
+              for (const tr of update.transactions) {
+                for (const e of tr.effects) {
+                  if (e.is(acceptedSuggestionEffect)) {
+                    if (e.value.phase === "undo") {
+                      onUndoAcceptedSuggestionRef.current(e.value.id, e.value.docPath);
+                    } else if (e.value.phase === "redo") {
+                      onRedoAcceptedSuggestionRef.current(
+                        e.value.id,
+                        e.value.docPath,
+                        e.value.appliedReplacement
+                      );
+                    }
+                  }
+                }
+              }
 
               if (pastedImagesRef.current.size > 0) {
                 const isUndo = update.transactions.some((tr) => tr.isUserEvent("undo"));
@@ -444,7 +505,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
     }, [reviews, selectedReviewId, showReviewOverlays]);
 
     useImperativeHandle(ref, () => ({
-      scrollToRange(from: number, to: number) {
+      scrollToRange(from: number, to: number, focus = true) {
         const view = viewRef.current;
         if (!view) return;
         const max = view.state.doc.length;
@@ -454,7 +515,7 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           selection: { anchor: a, head: b },
           effects: EditorView.scrollIntoView(a, { y: "center" }),
         });
-        view.focus();
+        if (focus) view.focus();
       },
       applyReplacement(from: number, to: number, insert: string, isolateUndo = false) {
         const view = viewRef.current;
@@ -469,6 +530,41 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           ...(isolateUndo ? { annotations: isolateHistory.of("full") } : {}),
         });
         view.focus();
+      },
+      applyReviewSuggestion(
+        from: number,
+        to: number,
+        insert: string,
+        meta: { id: string; docPath: string }
+      ) {
+        const view = viewRef.current;
+        if (!view) return;
+        const max = view.state.doc.length;
+        const a = Math.max(0, Math.min(from, max));
+        const b = Math.max(a, Math.min(to, max));
+        view.dispatch({
+          changes: { from: a, to: b, insert },
+          selection: { anchor: a + insert.length },
+          effects: [
+            EditorView.scrollIntoView(a, { y: "center" }),
+            acceptedSuggestionEffect.of({
+              id: meta.id,
+              docPath: meta.docPath,
+              appliedReplacement: insert,
+              phase: "apply",
+            }),
+          ],
+          annotations: isolateHistory.of("full"),
+        });
+        view.focus();
+      },
+      undoLastEdit() {
+        const view = viewRef.current;
+        if (!view) return;
+        undo(view);
+      },
+      getDocText(): string {
+        return viewRef.current?.state.doc.toString() ?? "";
       },
       insertAtCursor(text: string) {
         const view = viewRef.current;

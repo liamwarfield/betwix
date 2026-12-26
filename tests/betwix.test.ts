@@ -19,7 +19,7 @@ import { reflowTypstProse } from "../src/shared/typstWrap";
 import { threeWayMergeText } from "../src/server/merge";
 import { checkTypstGrammar } from "../src/server/grammar";
 import { buildMediaInventory } from "../src/server/media";
-import { runBlogDeploy } from "../src/server/workflow";
+import { commitAndPushBlog, runBlogDeploy } from "../src/server/workflow";
 import { computeInlineDiff, resolveReviewAnchor, resolveReviewItems } from "../src/shared/reviewAnchor";
 import {
   addReviewItems,
@@ -27,7 +27,9 @@ import {
   clearResolvedReviews,
   deleteReviewItem,
   getDocumentReviews,
+  HttpError,
   listReviewSummaries,
+  MalformedReviewFileError,
   updateReviewItem,
 } from "../src/server/reviews";
 import { BlogFileWatcher } from "../src/server/watcher";
@@ -672,6 +674,313 @@ describe("Agent reviews (Google Docs-style comments & suggestions)", () => {
       expect(events.some((e) => e.type === "reviews_changed")).toBe(true);
     } finally {
       watcher.stop();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects contradictory context, prefers wrapped context match over bare exact match, flags ambiguous quotes, and guards paragraph breaks/ReDoS", () => {
+    // Contradictory context on a single remaining match -> outdated (null)
+    const editedDoc = "The cat chased its own shadow.\n";
+    expect(
+      resolveReviewAnchor(editedDoc, {
+        quote: "its",
+        before: "The dog wagged ",
+        after: " tail",
+      })
+    ).toBeNull();
+
+    // Wrapped match with matching context + lineHint beats unrelated exact match elsewhere
+    const wrappedDoc = [
+      "Betwix adds agent",
+      "reviews for posts.",
+      "",
+      "Later we mention agent reviews again.",
+    ].join("\n");
+    const preferred = resolveReviewAnchor(wrappedDoc, {
+      quote: "agent reviews",
+      before: "Betwix adds ",
+      after: " for posts.",
+      lineHint: 1,
+    });
+    expect(preferred).not.toBeNull();
+    expect(preferred!.line).toBe(1);
+    expect(preferred!.endLine).toBe(2);
+    expect(preferred!.matchType).toBe("whitespace");
+    expect(preferred!.ambiguous).toBe(false);
+
+    // Ambiguous duplicate with no hints sets ambiguous: true
+    const ambigDoc = "typst here and typst there.\n";
+    const ambig = resolveReviewAnchor(ambigDoc, { quote: "typst" });
+    expect(ambig).not.toBeNull();
+    expect(ambig!.ambiguous).toBe(true);
+
+    // Paragraph breaks are NOT crossed by single-space quotes
+    const paraDoc = "foo\n\nbar\n";
+    expect(resolveReviewAnchor(paraDoc, { quote: "foo bar" })).toBeNull();
+    // Explicit blank line in quote still matches across paragraph break
+    expect(resolveReviewAnchor(paraDoc, { quote: "foo\n\nbar" })).not.toBeNull();
+
+    // Leading whitespace does not cause quadratic backtracking on 50,000 spaces
+    const start = performance.now();
+    const res = resolveReviewAnchor(" ".repeat(50_000), { quote: "  neverfound" });
+    const elapsedMs = performance.now() - start;
+    expect(res).toBeNull();
+    expect(elapsedMs).toBeLessThan(200);
+
+    // CRLF documents resolve to exact LF offsets matching CodeMirror
+    const crlfDoc = "line one\r\nline two\r\nfix teh typo\r\n";
+    const [crlfResolved] = resolveReviewItems(crlfDoc, [
+      {
+        id: "r1",
+        kind: "suggestion",
+        status: "open",
+        author: "Agent",
+        comment: "typo",
+        anchor: { quote: "teh" },
+        replacement: "the",
+        createdAt: "2026-12-26T00:00:00.000Z",
+        replies: [],
+      },
+    ]);
+    const lfDoc = crlfDoc.replace(/\r\n/g, "\n");
+    expect(crlfResolved.resolvedAnchor).not.toBeNull();
+    expect(
+      lfDoc.slice(crlfResolved.resolvedAnchor!.from, crlfResolved.resolvedAnchor!.to)
+    ).toBe("teh");
+    expect(crlfResolved.resolvedAnchor!.line).toBe(3);
+
+    // Emoji surrogate pairs and accented words stay intact in inline diffs
+    expect(computeInlineDiff("Hi 😀!", "Hi 😁!")).toEqual([
+      { type: "equal", text: "Hi " },
+      { type: "del", text: "😀" },
+      { type: "ins", text: "😁" },
+      { type: "equal", text: "!" },
+    ]);
+    expect(computeInlineDiff("a café", "a cafés")).toEqual([
+      { type: "equal", text: "a " },
+      { type: "del", text: "café" },
+      { type: "ins", text: "cafés" },
+    ]);
+  });
+
+  test("malformed review JSON is never overwritten or deleted, and validation returns typed HttpErrors", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "betwix-reviews-malformed-"));
+    try {
+      const tmpCfg = { ...cfg, blogRoot: tmpRoot };
+      fs.mkdirSync(path.join(tmpRoot, "content"), { recursive: true });
+      fs.writeFileSync(path.join(tmpRoot, "content", "a.typ"), "Hello typst and typst.\n", "utf8");
+      fs.writeFileSync(path.join(tmpRoot, "content", "b.typ"), "Good post.\n", "utf8");
+
+      // Valid review on b.typ
+      addReviewItems(tmpCfg, "content/b.typ", [
+        { kind: "comment", comment: "Nice!", anchor: null },
+      ]);
+
+      // Malformed JSON (trailing comma) on a.typ
+      const badPath = path.join(tmpRoot, ".betwix", "reviews", "content", "a.typ.json");
+      fs.mkdirSync(path.dirname(badPath), { recursive: true });
+      const badContent = '{"version": 1, "documentPath": "content/a.typ", "items": [{"kind":"comment","comment":"keep me"},]}\n';
+      fs.writeFileSync(badPath, badContent, "utf8");
+
+      // GET reports parseError instead of silently returning []
+      const loaded = getDocumentReviews(tmpCfg, "content/a.typ");
+      expect(loaded.items).toEqual([]);
+      expect(loaded.parseError).toContain("Malformed review file");
+
+      // Summaries skip malformed a.typ but still return valid b.typ
+      expect(listReviewSummaries(tmpCfg).map((s) => s.documentPath)).toEqual(["content/b.typ"]);
+
+      // All mutations refuse with MalformedReviewFileError (409) and leave the file intact
+      expect(() =>
+        addReviewItems(tmpCfg, "content/a.typ", [{ kind: "comment", comment: "x", anchor: null }])
+      ).toThrow(MalformedReviewFileError);
+      expect(() => deleteReviewItem(tmpCfg, "content/a.typ", "nonexistent")).toThrow(
+        MalformedReviewFileError
+      );
+      expect(() => clearResolvedReviews(tmpCfg, "content/a.typ")).toThrow(
+        MalformedReviewFileError
+      );
+      expect(fs.readFileSync(badPath, "utf8")).toBe(badContent);
+
+      // Remove malformed file and test strict POST / PATCH / DELETE validation & status codes
+      fs.unlinkSync(badPath);
+
+      // Ambiguous quote reported in ambiguousIds
+      const addedAmbig = addReviewItems(tmpCfg, "content/a.typ", [
+        {
+          kind: "suggestion",
+          anchor: { quote: "typst" },
+          replacement: "Typst",
+          comment: "Capitalize",
+        },
+      ]);
+      expect(addedAmbig.ambiguousIds).toEqual([addedAmbig.created[0].id]);
+      const id = addedAmbig.created[0].id;
+
+      // Strict POST rejects missing replacement and capitalized kind
+      const expectHttpStatus = (fn: () => unknown, status: number) => {
+        try {
+          fn();
+          throw new Error(`Expected HttpError(${status}), but did not throw`);
+        } catch (err) {
+          expect(err).toBeInstanceOf(HttpError);
+          expect((err as HttpError).status).toBe(status);
+        }
+      };
+
+      expectHttpStatus(
+        () =>
+          addReviewItems(tmpCfg, "content/a.typ", [
+            { kind: "suggestion", anchor: { quote: "Hello" }, comment: "no replacement" },
+          ]),
+        400
+      );
+      expectHttpStatus(
+        () =>
+          addReviewItems(tmpCfg, "content/a.typ", [
+            {
+              kind: "Suggestion" as unknown as "suggestion",
+              anchor: { quote: "Hello" },
+              replacement: "Hi",
+              comment: "bad case",
+            },
+          ]),
+        400
+      );
+      expectHttpStatus(
+        () => addReviewItems(tmpCfg, "../escape.typ", [{ kind: "comment", comment: "x" }]),
+        400
+      );
+      expectHttpStatus(
+        () => addReviewItems(tmpCfg, "content/missing.typ", [{ kind: "comment", comment: "x" }]),
+        404
+      );
+
+      // Strict PATCH validation rejects bad inputs without corrupting disk
+      const beforePatch = fs.readFileSync(badPath, "utf8");
+      expectHttpStatus(() => updateReviewItem(tmpCfg, "content/a.typ", id, { anchor: {} }), 400);
+      expectHttpStatus(() => updateReviewItem(tmpCfg, "content/a.typ", id, { anchor: null }), 400);
+      expectHttpStatus(
+        () => updateReviewItem(tmpCfg, "content/a.typ", id, { status: "acceptd" }),
+        400
+      );
+      expectHttpStatus(
+        () => updateReviewItem(tmpCfg, "content/a.typ", id, { alternatives: "not-array" }),
+        400
+      );
+      expect(fs.readFileSync(badPath, "utf8")).toBe(beforePatch);
+
+      // title: null clears title cleanly without throwing TypeError
+      updateReviewItem(tmpCfg, "content/a.typ", id, { title: "Temp" });
+      const cleared = updateReviewItem(tmpCfg, "content/a.typ", id, { title: null });
+      expect(cleared.items[0].title).toBeUndefined();
+
+      // Deleting missing ID throws 404 without deleting the file
+      expectHttpStatus(() => deleteReviewItem(tmpCfg, "content/a.typ", "no_such_id"), 404);
+      expect(fs.existsSync(badPath)).toBe(true);
+
+      // Hand-written file: missing replacement stays undefined (never silently becomes deletion ""),
+      // and prepending an item doesn't change the existing item's fallback ID
+      fs.writeFileSync(
+        badPath,
+        JSON.stringify([{ kind: "suggestion", anchor: { quote: "Hello" }, comment: "oops" }]),
+        "utf8"
+      );
+      const firstRead = getDocumentReviews(tmpCfg, "content/a.typ");
+      expect(firstRead.items[0].replacement).toBeUndefined();
+      const origId = firstRead.items[0].id;
+
+      fs.writeFileSync(
+        badPath,
+        JSON.stringify([
+          { kind: "comment", comment: "Prepended comment" },
+          { kind: "suggestion", anchor: { quote: "Hello" }, comment: "oops" },
+        ]),
+        "utf8"
+      );
+      const secondRead = getDocumentReviews(tmpCfg, "content/a.typ");
+      expect(secondRead.items[1].id).toBe(origId);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("BlogFileWatcher keeps emitting events after review directory is deleted and recreated", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "betwix-watch-recreate-"));
+    const watcher = new BlogFileWatcher();
+    try {
+      const tmpCfg = { ...cfg, blogRoot: tmpRoot };
+      fs.mkdirSync(path.join(tmpRoot, "content"), { recursive: true });
+      fs.writeFileSync(path.join(tmpRoot, "content", "post.typ"), "Hello world.\n", "utf8");
+
+      const events: Array<{ type: string; path?: string }> = [];
+      watcher.subscribe((ev) => events.push(ev));
+      watcher.start(tmpRoot);
+
+      // 1) Create first review
+      const first = addReviewItems(tmpCfg, "content/post.typ", [
+        { kind: "comment", comment: "First", anchor: null },
+      ]);
+      await new Promise((r) => setTimeout(r, 250));
+      expect(events.some((e) => e.type === "reviews_changed")).toBe(true);
+
+      // 2) Delete last review -> removes .betwix/reviews/content/
+      deleteReviewItem(tmpCfg, "content/post.typ", first.created[0].id);
+      await new Promise((r) => setTimeout(r, 250));
+      expect(fs.existsSync(path.join(tmpRoot, ".betwix/reviews/content"))).toBe(false);
+
+      // 3) Recreate review file
+      const second = addReviewItems(tmpCfg, "content/post.typ", [
+        { kind: "comment", comment: "Second", anchor: null },
+      ]);
+      await new Promise((r) => setTimeout(r, 250));
+
+      // 4) Edit the recreated file AGAIN — watcher must NOT be deaf!
+      events.length = 0;
+      addReviewReply(tmpCfg, "content/post.typ", second.created[0].id, {
+        author: "Liam",
+        text: "Still watching!",
+      });
+      await new Promise((r) => setTimeout(r, 300));
+      expect(events.some((e) => e.type === "reviews_changed")).toBe(true);
+    } finally {
+      watcher.stop();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("commitAndPushBlog excludes .betwix/ reviews even when not gitignored", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "betwix-commit-exclude-"));
+    const git = (...args: string[]) =>
+      Bun.spawnSync(
+        [
+          "git",
+          "-c",
+          "user.name=t",
+          "-c",
+          "user.email=t@example.com",
+          "-c",
+          "commit.gpgsign=false",
+          ...args,
+        ],
+        { cwd: tmpRoot }
+      );
+    try {
+      const tmpCfg = { ...cfg, blogRoot: tmpRoot };
+      git("init");
+      fs.mkdirSync(path.join(tmpRoot, "content"), { recursive: true });
+      fs.writeFileSync(path.join(tmpRoot, "content", "post.typ"), "Hello.\n", "utf8");
+      addReviewItems(tmpCfg, "content/post.typ", [
+        { kind: "comment", comment: "Private editorial note", anchor: null },
+      ]);
+
+      const commitRes = await commitAndPushBlog(tmpCfg, { message: "Add post", push: false });
+      expect(commitRes.ok).toBe(true);
+
+      const committedFiles = git("ls-tree", "-r", "--name-only", "HEAD").stdout.toString();
+      expect(committedFiles).toContain("content/post.typ");
+      expect(committedFiles).not.toContain(".betwix/");
+    } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });

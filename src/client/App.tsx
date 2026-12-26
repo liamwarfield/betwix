@@ -20,7 +20,7 @@ import type {
   ReviewItem,
   TwylaStatus,
 } from "../shared/types";
-import { resolveReviewItems } from "../shared/reviewAnchor";
+import { resolveReviewAnchor, resolveReviewItems } from "../shared/reviewAnchor";
 import { api, SaveConflictError } from "./api";
 import { EditorPane, type EditorHandle } from "./components/EditorPane";
 import { MediaPanel } from "./components/MediaPanel";
@@ -73,10 +73,15 @@ export const App: React.FC = () => {
   const [mediaLoading, setMediaLoading] = useState(false);
 
   // Agent Reviews (Google Docs-style comments & suggested changes)
-  const [rawReviews, setRawReviews] = useState<ReviewItem[]>([]);
+  const [reviewState, setReviewState] = useState<{
+    path: string | null;
+    items: ReviewItem[];
+    parseError?: string;
+  }>({ path: null, items: [] });
   const [reviewsLoading, setReviewsLoading] = useState(false);
   const [reviewSummaries, setReviewSummaries] = useState<Record<string, DocumentReviewsSummary>>({});
   const [selectedReviewId, setSelectedReviewId] = useState<string | null>(null);
+  const [reviewSelectionNonce, setReviewSelectionNonce] = useState(0);
   const [showReviewOverlays, setShowReviewOverlays] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem("betwix:showReviewOverlays");
@@ -115,15 +120,26 @@ export const App: React.FC = () => {
   const activeDocRef = useRef<BlogDocument | null>(null);
   const contentRef = useRef(content);
   const savedContentRef = useRef(savedContent);
+  const reviewStateRef = useRef(reviewState);
+  const activeConflictTotalRef = useRef(activeConflictTotal);
+  const inFlightReviewIdsRef = useRef<Set<string>>(new Set());
+  const revertingAcceptIdsRef = useRef<Set<string>>(new Set());
   activeDocRef.current = activeDoc;
   contentRef.current = content;
   savedContentRef.current = savedContent;
+  reviewStateRef.current = reviewState;
+  activeConflictTotalRef.current = activeConflictTotal;
 
   const dirty = activeDoc !== null && content !== savedContent;
 
+  const activeRawReviews =
+    activeDoc && reviewState.path === activeDoc.path ? reviewState.items : [];
+  const activeReviewParseError =
+    activeDoc && reviewState.path === activeDoc.path ? reviewState.parseError : undefined;
+
   const resolvedReviews = useMemo(
-    () => resolveReviewItems(content, rawReviews),
-    [content, rawReviews]
+    () => resolveReviewItems(content, activeRawReviews),
+    [content, activeRawReviews]
   );
 
   const openReviewCount = useMemo(
@@ -209,25 +225,35 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const refreshDocReviews = useCallback(async (relPath: string) => {
-    setReviewsLoading(true);
-    try {
-      const res = await api.getDocumentReviews(relPath);
-      if (activeDocRef.current?.path === relPath || !activeDocRef.current) {
-        setRawReviews(res.items);
+  const setReviewsForPath = useCallback(
+    (docPath: string, items: ReviewItem[], parseError?: string) => {
+      if (activeDocRef.current?.path !== docPath) return;
+      setReviewState({ path: docPath, items, parseError });
+    },
+    []
+  );
+
+  const refreshDocReviews = useCallback(
+    async (relPath: string) => {
+      setReviewsLoading(true);
+      try {
+        const res = await api.getDocumentReviews(relPath);
+        setReviewsForPath(relPath, res.items, res.parseError);
+      } catch {
+        // ignore
+      } finally {
+        setReviewsLoading(false);
       }
-    } catch {
-      // ignore
-    } finally {
-      setReviewsLoading(false);
-    }
-  }, []);
+    },
+    [setReviewsForPath]
+  );
 
   const openFile = useCallback(
     async (relPath: string) => {
       try {
         const doc = await api.readFile(relPath);
         setActiveDoc(doc);
+        activeDocRef.current = doc;
         setContent(doc.content);
         setSavedContent(doc.content);
         setExternalDiskDoc(null);
@@ -235,23 +261,20 @@ export const App: React.FC = () => {
         setMergeTargetDiskDoc(null);
         setActiveConflictTotal(0);
         setSelectedReviewId(null);
+        setReviewState({ path: relPath, items: [] });
         void api
           .getDocumentReviews(relPath)
           .then((res) => {
-            if (activeDocRef.current?.path === relPath) {
-              setRawReviews(res.items);
-            }
+            setReviewsForPath(relPath, res.items, res.parseError);
           })
           .catch(() => {
-            if (activeDocRef.current?.path === relPath) {
-              setRawReviews([]);
-            }
+            setReviewsForPath(relPath, []);
           });
       } catch (err) {
         showToast(`Failed to open ${relPath}: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [showToast]
+    [setReviewsForPath, showToast]
   );
 
   const checkActiveFileFromDisk = useCallback(async () => {
@@ -576,131 +599,214 @@ export const App: React.FC = () => {
     setSelectedReviewId(id);
     if (openPanel) {
       setRightTab("reviews");
+      setReviewSelectionNonce((n) => n + 1);
     }
   }, []);
 
-  const handleSelectReviewCard = useCallback((item: ResolvedReviewItem) => {
-    setSelectedReviewId(item.id);
-    if (item.resolvedAnchor) {
-      editorRef.current?.scrollToRange(item.resolvedAnchor.from, item.resolvedAnchor.to);
-    }
-  }, []);
+  const handleSelectReviewCard = useCallback(
+    (item: ResolvedReviewItem, opts?: { focusEditor?: boolean }) => {
+      setSelectedReviewId(item.id);
+      if (item.resolvedAnchor) {
+        editorRef.current?.scrollToRange(
+          item.resolvedAnchor.from,
+          item.resolvedAnchor.to,
+          opts?.focusEditor ?? true
+        );
+      }
+    },
+    []
+  );
 
   const handleAcceptReviewSuggestion = useCallback(
     async (item: ResolvedReviewItem, replacementText: string) => {
       const cur = activeDocRef.current;
       if (!cur) return;
-      const anchor = item.resolvedAnchor;
-      if (!anchor) {
+      if (activeConflictTotalRef.current > 0) {
+        showToast("Resolve active merge conflicts before accepting suggestions");
+        return;
+      }
+      if (inFlightReviewIdsRef.current.has(item.id)) return;
+
+      // Re-verify item is still open on the active doc and re-resolve against live CodeMirror text
+      const state = reviewStateRef.current;
+      const liveItem =
+        state.path === cur.path ? state.items.find((i) => i.id === item.id) : undefined;
+      if (!liveItem || liveItem.status !== "open" || liveItem.kind !== "suggestion") {
+        return;
+      }
+      const liveDocText = editorRef.current?.getDocText() ?? contentRef.current.replace(/\r\n?/g, "\n");
+      const freshAnchor = resolveReviewAnchor(liveDocText, liveItem.anchor);
+      if (!freshAnchor) {
         showToast("Cannot apply suggestion: quoted text no longer matches document");
         return;
       }
-      editorRef.current?.applyReplacement(anchor.from, anchor.to, replacementText, true);
+
+      inFlightReviewIdsRef.current.add(item.id);
+      editorRef.current?.applyReviewSuggestion(freshAnchor.from, freshAnchor.to, replacementText, {
+        id: liveItem.id,
+        docPath: cur.path,
+      });
       try {
-        const res = await api.updateReviewItem(cur.path, item.id, {
+        const res = await api.updateReviewItem(cur.path, liveItem.id, {
           status: "accepted",
           appliedReplacement: replacementText,
         });
-        setRawReviews(res.items);
+        setReviewsForPath(cur.path, res.items, res.parseError);
         void refreshReviewSummaries();
-        showToast("Accepted suggestion (Ctrl+Z to undo edit)");
+        showToast("Accepted suggestion — save to write file (Ctrl+Z undoes & reopens)");
       } catch (err) {
-        showToast(`Failed to update review: ${err instanceof Error ? err.message : String(err)}`);
+        // Roll back the editor edit if persisting status failed
+        if (activeDocRef.current?.path === cur.path) {
+          revertingAcceptIdsRef.current.add(liveItem.id);
+          editorRef.current?.undoLastEdit();
+          revertingAcceptIdsRef.current.delete(liveItem.id);
+        }
+        showToast(`Failed to accept suggestion: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        inFlightReviewIdsRef.current.delete(item.id);
       }
     },
-    [refreshReviewSummaries, showToast]
+    [refreshReviewSummaries, setReviewsForPath, showToast]
+  );
+
+  const handleUndoAcceptedSuggestion = useCallback(
+    (id: string, docPath: string) => {
+      if (revertingAcceptIdsRef.current.has(id)) return;
+      void api
+        .updateReviewItem(docPath, id, { status: "open" })
+        .then((res) => {
+          setReviewsForPath(docPath, res.items, res.parseError);
+          void refreshReviewSummaries();
+          showToast("Undid accepted suggestion and reopened it");
+        })
+        .catch(() => {
+          // ignore if item was deleted
+        });
+    },
+    [refreshReviewSummaries, setReviewsForPath, showToast]
+  );
+
+  const handleRedoAcceptedSuggestion = useCallback(
+    (id: string, docPath: string, appliedReplacement: string) => {
+      void api
+        .updateReviewItem(docPath, id, { status: "accepted", appliedReplacement })
+        .then((res) => {
+          setReviewsForPath(docPath, res.items, res.parseError);
+          void refreshReviewSummaries();
+        })
+        .catch(() => {
+          // ignore if item was deleted
+        });
+    },
+    [refreshReviewSummaries, setReviewsForPath]
   );
 
   const handleRejectReviewSuggestion = useCallback(
     async (item: ResolvedReviewItem) => {
       const cur = activeDocRef.current;
-      if (!cur) return;
+      if (!cur || inFlightReviewIdsRef.current.has(item.id)) return;
+      inFlightReviewIdsRef.current.add(item.id);
       try {
         const res = await api.updateReviewItem(cur.path, item.id, { status: "rejected" });
-        setRawReviews(res.items);
+        setReviewsForPath(cur.path, res.items, res.parseError);
         void refreshReviewSummaries();
       } catch (err) {
         showToast(`Failed to reject suggestion: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        inFlightReviewIdsRef.current.delete(item.id);
       }
     },
-    [refreshReviewSummaries, showToast]
+    [refreshReviewSummaries, setReviewsForPath, showToast]
   );
 
   const handleResolveReviewComment = useCallback(
     async (item: ResolvedReviewItem) => {
       const cur = activeDocRef.current;
-      if (!cur) return;
+      if (!cur || inFlightReviewIdsRef.current.has(item.id)) return;
+      inFlightReviewIdsRef.current.add(item.id);
       try {
         const res = await api.updateReviewItem(cur.path, item.id, { status: "resolved" });
-        setRawReviews(res.items);
+        setReviewsForPath(cur.path, res.items, res.parseError);
         void refreshReviewSummaries();
       } catch (err) {
         showToast(`Failed to resolve comment: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        inFlightReviewIdsRef.current.delete(item.id);
       }
     },
-    [refreshReviewSummaries, showToast]
+    [refreshReviewSummaries, setReviewsForPath, showToast]
   );
 
   const handleReopenReviewItem = useCallback(
     async (item: ResolvedReviewItem) => {
       const cur = activeDocRef.current;
-      if (!cur) return;
+      if (!cur || inFlightReviewIdsRef.current.has(item.id)) return;
+      inFlightReviewIdsRef.current.add(item.id);
       try {
         const res = await api.updateReviewItem(cur.path, item.id, { status: "open" });
-        setRawReviews(res.items);
+        setReviewsForPath(cur.path, res.items, res.parseError);
         void refreshReviewSummaries();
       } catch (err) {
         showToast(`Failed to reopen item: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        inFlightReviewIdsRef.current.delete(item.id);
       }
     },
-    [refreshReviewSummaries, showToast]
+    [refreshReviewSummaries, setReviewsForPath, showToast]
   );
 
   const handleDeleteReviewItem = useCallback(
     async (item: ResolvedReviewItem) => {
       const cur = activeDocRef.current;
-      if (!cur) return;
+      if (!cur || inFlightReviewIdsRef.current.has(item.id)) return;
+      inFlightReviewIdsRef.current.add(item.id);
       try {
         const res = await api.deleteReviewItem(cur.path, item.id);
-        setRawReviews(res.items);
+        setReviewsForPath(cur.path, res.items, res.parseError);
         if (selectedReviewId === item.id) setSelectedReviewId(null);
         void refreshReviewSummaries();
       } catch (err) {
         showToast(`Failed to delete item: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        inFlightReviewIdsRef.current.delete(item.id);
       }
     },
-    [refreshReviewSummaries, selectedReviewId, showToast]
+    [refreshReviewSummaries, selectedReviewId, setReviewsForPath, showToast]
   );
 
   const handleReplyReviewItem = useCallback(
-    async (item: ResolvedReviewItem, text: string) => {
+    async (item: ResolvedReviewItem, text: string): Promise<boolean> => {
       const cur = activeDocRef.current;
-      if (!cur) return;
+      if (!cur) return false;
       try {
         const res = await api.addReviewReply(cur.path, item.id, text, "Liam");
-        setRawReviews(res.items);
+        setReviewsForPath(cur.path, res.items, res.parseError);
+        return true;
       } catch (err) {
         showToast(`Failed to add reply: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
       }
     },
-    [showToast]
+    [setReviewsForPath, showToast]
   );
 
   const handleCreateReviewComment = useCallback(
-    async (input: CreateReviewItemInput) => {
+    async (input: CreateReviewItemInput): Promise<boolean> => {
       const cur = activeDocRef.current;
-      if (!cur) return;
+      if (!cur) return false;
       try {
         const res = await api.addReviewItems(cur.path, [input]);
-        setRawReviews(res.items);
+        setReviewsForPath(cur.path, res.items);
         if (res.created[0]) setSelectedReviewId(res.created[0].id);
         void refreshReviewSummaries();
         showToast("Added comment");
+        return true;
       } catch (err) {
         showToast(`Failed to add comment: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
       }
     },
-    [refreshReviewSummaries, showToast]
+    [refreshReviewSummaries, setReviewsForPath, showToast]
   );
 
   const handleClearResolvedReviews = useCallback(async () => {
@@ -708,13 +814,13 @@ export const App: React.FC = () => {
     if (!cur) return;
     try {
       const res = await api.clearResolvedReviews(cur.path);
-      setRawReviews(res.items);
+      setReviewsForPath(cur.path, res.items, res.parseError);
       void refreshReviewSummaries();
       showToast("Cleared resolved review items");
     } catch (err) {
       showToast(`Failed to clear resolved items: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [refreshReviewSummaries, showToast]);
+  }, [refreshReviewSummaries, setReviewsForPath, showToast]);
 
   const handleNavigateFromPreview = useCallback(
     (blogPath: string) => {
@@ -738,8 +844,15 @@ export const App: React.FC = () => {
     const created = await api.createPage(payload);
     await refreshFiles();
     setActiveDoc(created);
+    activeDocRef.current = created;
     setContent(created.content);
     setSavedContent(created.content);
+    setExternalDiskDoc(null);
+    setPreMergeContent(null);
+    setMergeTargetDiskDoc(null);
+    setActiveConflictTotal(0);
+    setSelectedReviewId(null);
+    setReviewState({ path: created.path, items: [] });
     showToast(`Created ${created.path}`);
   };
 
@@ -867,7 +980,7 @@ export const App: React.FC = () => {
             lints={lints}
             reviews={resolvedReviews}
             selectedReviewId={selectedReviewId}
-            showReviewOverlays={showReviewOverlays}
+            showReviewOverlays={showReviewOverlays && activeConflictTotal === 0}
             style={{ width: `${splitPercent}%` }}
             onChange={setContent}
             onSave={() => void handleSave()}
@@ -893,6 +1006,8 @@ export const App: React.FC = () => {
             }
             onRejectReviewSuggestion={(item) => void handleRejectReviewSuggestion(item)}
             onResolveReviewComment={(item) => void handleResolveReviewComment(item)}
+            onUndoAcceptedSuggestion={handleUndoAcceptedSuggestion}
+            onRedoAcceptedSuggestion={handleRedoAcceptedSuggestion}
             onPasteImage={handlePasteImage}
             onUndoPastedImage={handleUndoPastedImage}
             onRedoPastedImage={handleRedoPastedImage}
@@ -1001,10 +1116,14 @@ export const App: React.FC = () => {
 
             {rightTab === "reviews" && (
               <ReviewsPanel
+                key={activeDoc?.path ?? "__none__"}
                 docPath={activeDoc?.path ?? null}
                 items={resolvedReviews}
+                parseError={activeReviewParseError}
+                mergeActive={activeConflictTotal > 0}
                 loading={reviewsLoading}
                 selectedId={selectedReviewId}
+                selectionNonce={reviewSelectionNonce}
                 showOverlays={showReviewOverlays}
                 onToggleOverlays={handleToggleReviewOverlays}
                 onRefresh={() => {

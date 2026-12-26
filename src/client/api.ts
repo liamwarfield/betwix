@@ -171,6 +171,7 @@ export const api = {
       reviewFilePath: string;
       created: ResolvedReviewItem[];
       outdatedIds: string[];
+      ambiguousIds: string[];
       items: ResolvedReviewItem[];
     }>("/api/reviews", {
       method: "POST",

@@ -20,14 +20,40 @@ import type { InternalConfig } from "./config";
 
 export const REVIEWS_DIR_REL = ".betwix/reviews";
 
+export class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+  }
+}
+
+export class MalformedReviewFileError extends HttpError {
+  reviewFilePath: string;
+  constructor(reviewFilePath: string, detail: string) {
+    super(409, `Malformed review file "${reviewFilePath}": ${detail}`);
+    this.name = "MalformedReviewFileError";
+    this.reviewFilePath = reviewFilePath;
+  }
+}
+
 export function normalizeDocPath(documentPath: string): string {
   return documentPath.replace(/\\/g, "/").replace(/^\/+/, "");
+}
+
+function safeResolveBlogPath(cfg: InternalConfig, relPath: string): string {
+  try {
+    return resolveBlogPath(cfg, relPath);
+  } catch (err) {
+    throw new HttpError(400, err instanceof Error ? err.message : String(err));
+  }
 }
 
 export function getReviewFileRelPath(documentPath: string): string {
   const norm = normalizeDocPath(documentPath);
   if (!norm || norm.split("/").includes("..")) {
-    throw new Error(`Invalid document path: ${documentPath}`);
+    throw new HttpError(400, `Invalid document path: ${documentPath}`);
   }
   return `${REVIEWS_DIR_REL}/${norm}.json`;
 }
@@ -40,11 +66,19 @@ export function docPathFromReviewRelPath(reviewRelPath: string): string | null {
   return docPath || null;
 }
 
-function makeStableFallbackId(raw: Record<string, unknown>, idx: number): string {
+/**
+ * Stable content-derived fallback ID (excludes array index so inserting an
+ * earlier item in a hand-written review file doesn't scramble later IDs).
+ */
+function makeStableFallbackId(raw: Record<string, unknown>): string {
   const anchor = raw.anchor as Record<string, unknown> | undefined;
-  const quote = typeof anchor?.quote === "string" ? anchor.quote : typeof raw.quote === "string" ? raw.quote : "";
+  const quote =
+    typeof anchor?.quote === "string"
+      ? anchor.quote
+      : typeof raw.quote === "string"
+        ? raw.quote
+        : "";
   const seed = JSON.stringify([
-    idx,
     raw.kind ?? "",
     quote,
     raw.replacement ?? "",
@@ -59,7 +93,12 @@ function generateId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
 }
 
-function normalizeSeverity(val: unknown): ReviewSeverity {
+function parseStrictSeverity(val: unknown): ReviewSeverity {
+  if (val === "high" || val === "normal" || val === "low") return val;
+  throw new HttpError(400, `Invalid severity "${String(val)}" (expected "high", "normal", or "low")`);
+}
+
+function normalizeLenientSeverity(val: unknown): ReviewSeverity {
   if (typeof val !== "string") return "normal";
   const lower = val.trim().toLowerCase();
   if (lower === "high" || lower === "critical" || lower === "error" || lower === "important") {
@@ -71,16 +110,54 @@ function normalizeSeverity(val: unknown): ReviewSeverity {
   return "normal";
 }
 
-function normalizeStatus(val: unknown): ReviewItemStatus {
+function parseStrictStatus(val: unknown): ReviewItemStatus {
+  if (val === "open" || val === "accepted" || val === "rejected" || val === "resolved") {
+    return val;
+  }
+  throw new HttpError(
+    400,
+    `Invalid status "${String(val)}" (expected "open", "accepted", "rejected", or "resolved")`
+  );
+}
+
+function normalizeLenientStatus(val: unknown): ReviewItemStatus {
   if (val === "open" || val === "accepted" || val === "rejected" || val === "resolved") {
     return val;
   }
   return "open";
 }
 
-function normalizeAnchor(raw: Record<string, unknown>): ReviewAnchor | null {
+function validateStrictAnchor(rawAnchor: unknown): ReviewAnchor | null {
+  if (rawAnchor === null || rawAnchor === undefined) return null;
+  if (typeof rawAnchor !== "object" || Array.isArray(rawAnchor)) {
+    throw new HttpError(400, "anchor must be an object or null");
+  }
+  const src = rawAnchor as Record<string, unknown>;
+  if (typeof src.quote !== "string" || src.quote.length === 0) {
+    throw new HttpError(400, "anchor.quote must be a non-empty string");
+  }
+  const anchor: ReviewAnchor = { quote: src.quote };
+  if (src.before !== undefined) {
+    if (typeof src.before !== "string") throw new HttpError(400, "anchor.before must be a string");
+    if (src.before.length > 0) anchor.before = src.before;
+  }
+  if (src.after !== undefined) {
+    if (typeof src.after !== "string") throw new HttpError(400, "anchor.after must be a string");
+    if (src.after.length > 0) anchor.after = src.after;
+  }
+  const lineHintRaw = src.lineHint ?? src.line;
+  if (lineHintRaw !== undefined) {
+    if (typeof lineHintRaw !== "number" || !Number.isFinite(lineHintRaw) || lineHintRaw <= 0) {
+      throw new HttpError(400, "anchor.lineHint must be a positive number");
+    }
+    anchor.lineHint = Math.floor(lineHintRaw);
+  }
+  return anchor;
+}
+
+function normalizeLenientAnchor(raw: Record<string, unknown>): ReviewAnchor | null {
   const src =
-    raw.anchor && typeof raw.anchor === "object"
+    raw.anchor && typeof raw.anchor === "object" && !Array.isArray(raw.anchor)
       ? (raw.anchor as Record<string, unknown>)
       : typeof raw.quote === "string"
         ? raw
@@ -122,7 +199,7 @@ function normalizeReplies(rawReplies: unknown, fallbackIso: string): ReviewReply
         ? obj.id.trim()
         : `rep_${crypto
             .createHash("sha1")
-            .update(`${i}:${author}:${text}`)
+            .update(`${author}:${text}:${createdAt}`)
             .digest("hex")
             .slice(0, 8)}`;
     out.push({ id, author, text, createdAt });
@@ -130,22 +207,18 @@ function normalizeReplies(rawReplies: unknown, fallbackIso: string): ReviewReply
   return out;
 }
 
-function normalizeItem(
-  rawInput: unknown,
-  idx: number,
-  fallbackIso: string,
-  generateFreshId = false
-): ReviewItem | null {
-  if (!rawInput || typeof rawInput !== "object") return null;
+function normalizeItemFromDisk(rawInput: unknown, fallbackIso: string): ReviewItem | null {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return null;
   const raw = rawInput as Record<string, unknown>;
 
+  const rawKindStr = typeof raw.kind === "string" ? raw.kind.trim().toLowerCase() : undefined;
   const kind: ReviewItemKind =
-    raw.kind === "suggestion" ||
-    (raw.kind === undefined && typeof raw.replacement === "string")
+    rawKindStr === "suggestion" ||
+    (rawKindStr === undefined && typeof raw.replacement === "string")
       ? "suggestion"
       : "comment";
 
-  const anchor = normalizeAnchor(raw);
+  const anchor = normalizeLenientAnchor(raw);
   const comment = typeof raw.comment === "string" ? raw.comment : "";
   const title =
     typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : undefined;
@@ -155,14 +228,12 @@ function normalizeItem(
     typeof raw.category === "string" && raw.category.trim()
       ? raw.category.trim().toLowerCase()
       : undefined;
-  const severity = normalizeSeverity(raw.severity);
-  const status = normalizeStatus(raw.status);
+  const severity = normalizeLenientSeverity(raw.severity);
+  const status = normalizeLenientStatus(raw.status);
   const id =
     typeof raw.id === "string" && raw.id.trim()
       ? raw.id.trim()
-      : generateFreshId
-        ? generateId("rev")
-        : makeStableFallbackId(raw, idx);
+      : makeStableFallbackId(raw);
 
   const createdAt =
     typeof raw.createdAt === "string" && raw.createdAt.trim()
@@ -193,14 +264,16 @@ function normalizeItem(
   };
 
   if (kind === "suggestion") {
-    const replacement = typeof raw.replacement === "string" ? raw.replacement : "";
-    item.replacement = replacement;
+    // Preserve undefined if missing on disk so we never silently turn a malformed suggestion into a deletion
+    if (typeof raw.replacement === "string") {
+      item.replacement = raw.replacement;
+    }
     if (Array.isArray(raw.alternatives)) {
       const alts = Array.from(
         new Set(
           raw.alternatives
             .filter((v): v is string => typeof v === "string")
-            .filter((v) => v !== replacement)
+            .filter((v) => v !== item.replacement)
         )
       );
       if (alts.length > 0) {
@@ -212,12 +285,107 @@ function normalizeItem(
   return item;
 }
 
+function validateStrictCreateItem(rawInput: unknown, idx: number, nowIso: string): ReviewItem {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
+    throw new HttpError(400, `Item at index ${idx} must be an object`);
+  }
+  const raw = rawInput as Record<string, unknown>;
+
+  if (raw.kind !== "comment" && raw.kind !== "suggestion") {
+    throw new HttpError(
+      400,
+      `Item at index ${idx} has invalid kind "${String(raw.kind)}" (expected "comment" or "suggestion")`
+    );
+  }
+  const kind: ReviewItemKind = raw.kind;
+
+  if (raw.comment !== undefined && typeof raw.comment !== "string") {
+    throw new HttpError(400, `Item at index ${idx}: comment must be a string`);
+  }
+  const comment = typeof raw.comment === "string" ? raw.comment : "";
+
+  if (raw.title !== undefined && raw.title !== null && typeof raw.title !== "string") {
+    throw new HttpError(400, `Item at index ${idx}: title must be a string`);
+  }
+  const title =
+    typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : undefined;
+
+  if (raw.author !== undefined && typeof raw.author !== "string") {
+    throw new HttpError(400, `Item at index ${idx}: author must be a string`);
+  }
+  const author =
+    typeof raw.author === "string" && raw.author.trim() ? raw.author.trim() : "Agent";
+
+  if (raw.category !== undefined && raw.category !== null && typeof raw.category !== "string") {
+    throw new HttpError(400, `Item at index ${idx}: category must be a string`);
+  }
+  const category =
+    typeof raw.category === "string" && raw.category.trim()
+      ? raw.category.trim().toLowerCase()
+      : undefined;
+
+  const severity: ReviewSeverity =
+    raw.severity === undefined ? "normal" : parseStrictSeverity(raw.severity);
+
+  const anchor = validateStrictAnchor(raw.anchor);
+
+  if (kind === "suggestion") {
+    if (!anchor) {
+      throw new HttpError(400, `Suggestion at index ${idx} must include anchor.quote`);
+    }
+    if (typeof raw.replacement !== "string") {
+      throw new HttpError(
+        400,
+        `Suggestion at index ${idx} must include a string "replacement" (use "" for deletion)`
+      );
+    }
+  } else if (!comment.trim() && !title) {
+    throw new HttpError(400, `Comment at index ${idx} must include non-empty comment text or title`);
+  }
+
+  let alternatives: string[] | undefined;
+  if (raw.alternatives !== undefined) {
+    if (!Array.isArray(raw.alternatives) || !raw.alternatives.every((v) => typeof v === "string")) {
+      throw new HttpError(400, `Item at index ${idx}: alternatives must be an array of strings`);
+    }
+    if (kind === "suggestion") {
+      const clean = Array.from(
+        new Set((raw.alternatives as string[]).filter((v) => v !== raw.replacement))
+      );
+      if (clean.length > 0) alternatives = clean;
+    }
+  }
+
+  const id =
+    typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : generateId("rev");
+
+  const item: ReviewItem = {
+    id,
+    kind,
+    status: "open",
+    author,
+    ...(title ? { title } : {}),
+    comment,
+    ...(category ? { category } : {}),
+    severity,
+    anchor,
+    createdAt: nowIso,
+    replies: [],
+  };
+
+  if (kind === "suggestion") {
+    item.replacement = raw.replacement as string;
+    if (alternatives) item.alternatives = alternatives;
+  }
+
+  return item;
+}
+
 function readRawReviewItems(cfg: InternalConfig, documentPath: string): ReviewItem[] {
   const norm = normalizeDocPath(documentPath);
-  // Ensure documentPath is inside blogRoot
-  resolveBlogPath(cfg, norm);
+  safeResolveBlogPath(cfg, norm);
   const reviewRel = getReviewFileRelPath(norm);
-  const reviewAbs = resolveBlogPath(cfg, reviewRel);
+  const reviewAbs = safeResolveBlogPath(cfg, reviewRel);
   if (!fs.existsSync(reviewAbs) || !fs.statSync(reviewAbs).isFile()) {
     return [];
   }
@@ -230,20 +398,33 @@ function readRawReviewItems(cfg: InternalConfig, documentPath: string): ReviewIt
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
-  } catch {
-    return [];
+  } catch (err) {
+    throw new MalformedReviewFileError(
+      reviewRel,
+      err instanceof Error ? err.message : "Invalid JSON"
+    );
   }
 
-  const rawList: unknown[] = Array.isArray(parsed)
-    ? parsed
-    : parsed && typeof parsed === "object" && Array.isArray((parsed as { items?: unknown }).items)
-      ? (parsed as { items: unknown[] }).items
-      : [];
+  let rawList: unknown[];
+  if (Array.isArray(parsed)) {
+    rawList = parsed;
+  } else if (
+    parsed &&
+    typeof parsed === "object" &&
+    Array.isArray((parsed as { items?: unknown }).items)
+  ) {
+    rawList = (parsed as { items: unknown[] }).items;
+  } else {
+    throw new MalformedReviewFileError(
+      reviewRel,
+      'Expected a JSON array or an object with an "items" array'
+    );
+  }
 
   const items: ReviewItem[] = [];
   const seenIds = new Set<string>();
   for (let i = 0; i < rawList.length; i++) {
-    const normItem = normalizeItem(rawList[i], i, fallbackIso, false);
+    const normItem = normalizeItemFromDisk(rawList[i], fallbackIso);
     if (!normItem) continue;
     let uniqueId = normItem.id;
     let suffix = 2;
@@ -259,7 +440,7 @@ function readRawReviewItems(cfg: InternalConfig, documentPath: string): ReviewIt
 }
 
 function cleanupEmptyReviewDirs(cfg: InternalConfig, startDir: string): void {
-  const reviewsRoot = resolveBlogPath(cfg, REVIEWS_DIR_REL);
+  const reviewsRoot = safeResolveBlogPath(cfg, REVIEWS_DIR_REL);
   let cur = startDir;
   while (cur.startsWith(reviewsRoot) && cur !== reviewsRoot) {
     try {
@@ -281,9 +462,9 @@ function writeReviewItems(
   items: ReviewItem[]
 ): string {
   const norm = normalizeDocPath(documentPath);
-  resolveBlogPath(cfg, norm);
+  safeResolveBlogPath(cfg, norm);
   const reviewRel = getReviewFileRelPath(norm);
-  const reviewAbs = resolveBlogPath(cfg, reviewRel);
+  const reviewAbs = safeResolveBlogPath(cfg, reviewRel);
 
   if (items.length === 0) {
     if (fs.existsSync(reviewAbs)) {
@@ -298,13 +479,20 @@ function writeReviewItems(
     documentPath: norm,
     items,
   };
-  fs.mkdirSync(path.dirname(reviewAbs), { recursive: true });
-  fs.writeFileSync(reviewAbs, JSON.stringify(payload, null, 2) + "\n", "utf8");
+  const dir = path.dirname(reviewAbs);
+  fs.mkdirSync(dir, { recursive: true });
+  // Atomic temp-file write + rename prevents partial reads by agents or the watcher
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(reviewAbs)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`
+  );
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+  fs.renameSync(tmpPath, reviewAbs);
   return reviewRel;
 }
 
 function readDocumentTextOrEmpty(cfg: InternalConfig, documentPath: string): string {
-  const abs = resolveBlogPath(cfg, normalizeDocPath(documentPath));
+  const abs = safeResolveBlogPath(cfg, normalizeDocPath(documentPath));
   if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
     return "";
   }
@@ -318,7 +506,20 @@ export function getDocumentReviews(
 ): DocumentReviewsResponse {
   const norm = normalizeDocPath(documentPath);
   const reviewFilePath = getReviewFileRelPath(norm);
-  const rawItems = readRawReviewItems(cfg, norm);
+  let rawItems: ReviewItem[];
+  try {
+    rawItems = readRawReviewItems(cfg, norm);
+  } catch (err) {
+    if (err instanceof MalformedReviewFileError) {
+      return {
+        documentPath: norm,
+        reviewFilePath,
+        items: [],
+        parseError: err.message,
+      };
+    }
+    throw err;
+  }
   const docText =
     typeof overrideDocText === "string"
       ? overrideDocText
@@ -334,6 +535,7 @@ export function getDocumentReviews(
 function walkReviewFiles(dir: string, out: string[]): void {
   if (!fs.existsSync(dir)) return;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".")) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       walkReviewFiles(full, out);
@@ -356,7 +558,14 @@ export function listReviewSummaries(cfg: InternalConfig): DocumentReviewsSummary
     const rel = path.relative(root, abs).replace(/\\/g, "/");
     const docPath = docPathFromReviewRelPath(rel);
     if (!docPath) continue;
-    const items = readRawReviewItems(cfg, docPath);
+
+    let items: ReviewItem[];
+    try {
+      items = readRawReviewItems(cfg, docPath);
+    } catch {
+      // Skip malformed review files individually so other documents' summaries still load
+      continue;
+    }
     if (items.length === 0) continue;
 
     let open = 0;
@@ -399,34 +608,26 @@ export function addReviewItems(
   reviewFilePath: string;
   created: ResolvedReviewItem[];
   outdatedIds: string[];
+  ambiguousIds: string[];
   items: ResolvedReviewItem[];
 } {
   if (!Array.isArray(inputs) || inputs.length === 0) {
-    throw new Error("At least one review item is required");
+    throw new HttpError(400, "At least one review item is required");
   }
   const norm = normalizeDocPath(documentPath);
-  const absDoc = resolveBlogPath(cfg, norm);
+  const absDoc = safeResolveBlogPath(cfg, norm);
   if (!fs.existsSync(absDoc) || !fs.statSync(absDoc).isFile()) {
-    throw new Error(`Document not found: ${norm}`);
+    throw new HttpError(404, `Document not found: ${norm}`);
   }
 
+  // Will throw MalformedReviewFileError (409) if existing JSON is broken, preventing overwrite
   const existing = readRawReviewItems(cfg, norm);
   const usedIds = new Set(existing.map((i) => i.id));
   const nowIso = new Date().toISOString();
   const createdRaw: ReviewItem[] = [];
 
   for (let idx = 0; idx < inputs.length; idx++) {
-    const raw = inputs[idx];
-    const item = normalizeItem(raw, existing.length + idx, nowIso, true);
-    if (!item) {
-      throw new Error(`Invalid review item at index ${idx}`);
-    }
-    if (item.kind === "suggestion" && (!item.anchor || !item.anchor.quote)) {
-      throw new Error(`Suggestion at index ${idx} must include anchor.quote`);
-    }
-    if (item.kind === "comment" && !item.comment.trim() && !item.title?.trim()) {
-      throw new Error(`Comment at index ${idx} must include comment text`);
-    }
+    const item = validateStrictCreateItem(inputs[idx], idx, nowIso);
     while (usedIds.has(item.id)) {
       item.id = generateId("rev");
     }
@@ -441,12 +642,16 @@ export function addReviewItems(
   const createdIds = new Set(createdRaw.map((c) => c.id));
   const created = resolvedAll.filter((i) => createdIds.has(i.id));
   const outdatedIds = created.filter((i) => i.outdated).map((i) => i.id);
+  const ambiguousIds = created
+    .filter((i) => i.resolvedAnchor?.ambiguous)
+    .map((i) => i.id);
 
   return {
     documentPath: norm,
     reviewFilePath,
     created,
     outdatedIds,
+    ambiguousIds,
     items: resolvedAll,
   };
 }
@@ -455,64 +660,102 @@ export function updateReviewItem(
   cfg: InternalConfig,
   documentPath: string,
   id: string,
-  patch: {
-    status?: ReviewItemStatus;
-    comment?: string;
-    title?: string;
-    category?: string;
-    severity?: ReviewSeverity;
-    replacement?: string;
-    alternatives?: string[];
-    anchor?: ReviewAnchor | null;
-    appliedReplacement?: string;
-  }
+  patch: Record<string, unknown>
 ): DocumentReviewsResponse {
   const norm = normalizeDocPath(documentPath);
   const items = readRawReviewItems(cfg, norm);
   const idx = items.findIndex((i) => i.id === id);
   if (idx === -1) {
-    throw new Error(`Review item not found: ${id}`);
+    throw new HttpError(404, `Review item not found: ${id}`);
   }
 
   const nowIso = new Date().toISOString();
   const cur = items[idx];
   const next: ReviewItem = { ...cur, updatedAt: nowIso };
 
+  // Validate ALL fields before writing anything to disk
   if (patch.status !== undefined) {
-    next.status = normalizeStatus(patch.status);
+    next.status = parseStrictStatus(patch.status);
     if (next.status === "open") {
       delete next.resolvedAt;
     } else if (!next.resolvedAt) {
       next.resolvedAt = nowIso;
     }
   }
-  if (patch.comment !== undefined) next.comment = patch.comment;
+  if (patch.comment !== undefined) {
+    if (typeof patch.comment !== "string") {
+      throw new HttpError(400, "comment must be a string");
+    }
+    next.comment = patch.comment;
+  }
   if (patch.title !== undefined) {
-    if (patch.title.trim()) next.title = patch.title.trim();
-    else delete next.title;
+    if (patch.title === null || patch.title === "") {
+      delete next.title;
+    } else if (typeof patch.title === "string") {
+      const trimmed = patch.title.trim();
+      if (trimmed) next.title = trimmed;
+      else delete next.title;
+    } else {
+      throw new HttpError(400, "title must be a string or null");
+    }
   }
   if (patch.category !== undefined) {
-    if (patch.category.trim()) next.category = patch.category.trim().toLowerCase();
-    else delete next.category;
+    if (patch.category === null || patch.category === "") {
+      delete next.category;
+    } else if (typeof patch.category === "string") {
+      const trimmed = patch.category.trim().toLowerCase();
+      if (trimmed) next.category = trimmed;
+      else delete next.category;
+    } else {
+      throw new HttpError(400, "category must be a string or null");
+    }
   }
   if (patch.severity !== undefined) {
-    next.severity = normalizeSeverity(patch.severity);
+    next.severity = parseStrictSeverity(patch.severity);
   }
-  if (patch.replacement !== undefined && next.kind === "suggestion") {
+  if (patch.replacement !== undefined) {
+    if (next.kind !== "suggestion") {
+      throw new HttpError(400, "Cannot set replacement on a comment item");
+    }
+    if (typeof patch.replacement !== "string") {
+      throw new HttpError(400, "replacement must be a string");
+    }
     next.replacement = patch.replacement;
   }
-  if (patch.alternatives !== undefined && next.kind === "suggestion") {
-    const clean = Array.from(
-      new Set(patch.alternatives.filter((v) => v !== next.replacement))
-    );
-    if (clean.length > 0) next.alternatives = clean;
-    else delete next.alternatives;
+  if (patch.alternatives !== undefined) {
+    if (next.kind !== "suggestion") {
+      throw new HttpError(400, "Cannot set alternatives on a comment item");
+    }
+    if (patch.alternatives === null) {
+      delete next.alternatives;
+    } else if (
+      Array.isArray(patch.alternatives) &&
+      patch.alternatives.every((v) => typeof v === "string")
+    ) {
+      const clean = Array.from(
+        new Set((patch.alternatives as string[]).filter((v) => v !== next.replacement))
+      );
+      if (clean.length > 0) next.alternatives = clean;
+      else delete next.alternatives;
+    } else {
+      throw new HttpError(400, "alternatives must be an array of strings or null");
+    }
   }
   if (patch.anchor !== undefined) {
-    next.anchor = patch.anchor;
+    const validatedAnchor = validateStrictAnchor(patch.anchor);
+    if (next.kind === "suggestion" && validatedAnchor === null) {
+      throw new HttpError(400, "Suggestion items cannot have a null anchor");
+    }
+    next.anchor = validatedAnchor;
   }
   if (patch.appliedReplacement !== undefined) {
-    next.appliedReplacement = patch.appliedReplacement;
+    if (patch.appliedReplacement === null) {
+      delete next.appliedReplacement;
+    } else if (typeof patch.appliedReplacement === "string") {
+      next.appliedReplacement = patch.appliedReplacement;
+    } else {
+      throw new HttpError(400, "appliedReplacement must be a string or null");
+    }
   }
 
   items[idx] = next;
@@ -531,21 +774,21 @@ export function addReviewReply(
   id: string,
   reply: { author?: string; text: string }
 ): DocumentReviewsResponse {
-  const text = reply.text.trim();
-  if (!text) {
-    throw new Error("Reply text cannot be empty");
+  if (typeof reply.text !== "string" || !reply.text.trim()) {
+    throw new HttpError(400, "Reply text cannot be empty");
   }
+  const text = reply.text.trim();
   const norm = normalizeDocPath(documentPath);
   const items = readRawReviewItems(cfg, norm);
   const idx = items.findIndex((i) => i.id === id);
   if (idx === -1) {
-    throw new Error(`Review item not found: ${id}`);
+    throw new HttpError(404, `Review item not found: ${id}`);
   }
 
   const nowIso = new Date().toISOString();
   const nextReply: ReviewReply = {
     id: generateId("rep"),
-    author: reply.author?.trim() || "Liam",
+    author: typeof reply.author === "string" && reply.author.trim() ? reply.author.trim() : "Liam",
     text,
     createdAt: nowIso,
   };
@@ -571,6 +814,10 @@ export function deleteReviewItem(
 ): DocumentReviewsResponse {
   const norm = normalizeDocPath(documentPath);
   const items = readRawReviewItems(cfg, norm);
+  const exists = items.some((i) => i.id === id);
+  if (!exists) {
+    throw new HttpError(404, `Review item not found: ${id}`);
+  }
   const filtered = items.filter((i) => i.id !== id);
   const reviewFilePath = writeReviewItems(cfg, norm, filtered);
   const docText = readDocumentTextOrEmpty(cfg, norm);

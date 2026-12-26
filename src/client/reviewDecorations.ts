@@ -1,5 +1,6 @@
 import { RangeSetBuilder, StateEffect, StateField, type Extension } from "@codemirror/state";
 import {
+  closeHoverTooltips,
   Decoration,
   EditorView,
   hoverTooltip,
@@ -64,6 +65,12 @@ class SuggestionInsertWidget extends WidgetType {
     span.title = "Suggested change — click to inspect in Reviews";
     span.setAttribute("data-review-id", this.itemId);
     span.onmousedown = (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    span.onclick = (e) => {
+      if (e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
       this.onClick(this.itemId);
@@ -93,7 +100,6 @@ function buildReviewDecorations(
     )
     .sort((a, b) => a.resolvedAnchor.from - b.resolvedAnchor.from);
 
-  // Track ranges that already have fine-grained suggestion inline widgets so overlapping suggestions stay tidy
   const widgetRanges: Array<{ from: number; to: number }> = [];
   const overlapsWidgetRange = (from: number, to: number) =>
     widgetRanges.some((r) => from < r.to && to > r.from);
@@ -105,7 +111,8 @@ function buildReviewDecorations(
 
     const isSelected = item.id === payload.selectedId;
 
-    if (item.kind === "comment") {
+    // Render comments (and malformed suggestions missing `replacement`) as highlight marks
+    if (item.kind === "comment" || typeof item.replacement !== "string") {
       entries.push({
         from,
         to,
@@ -119,9 +126,8 @@ function buildReviewDecorations(
       continue;
     }
 
-    // Suggestion decoration (Google Docs Suggesting Mode)
     const matchedText = item.resolvedAnchor.matchedText;
-    const replacement = item.replacement ?? "";
+    const replacement = item.replacement;
     const canShowInlineDiff =
       !overlapsWidgetRange(from, to) &&
       matchedText.length <= 240 &&
@@ -130,7 +136,6 @@ function buildReviewDecorations(
 
     if (canShowInlineDiff) {
       widgetRanges.push({ from, to });
-      // Subtle span background tying the suggestion together
       entries.push({
         from,
         to,
@@ -178,7 +183,6 @@ function buildReviewDecorations(
         }
       }
     } else {
-      // Multi-line, long, or overlapping suggestion: strike span + compact pill at end
       entries.push({
         from,
         to,
@@ -222,7 +226,25 @@ function buildReviewDecorations(
   return builder.finish();
 }
 
+function wireTooltipButton(
+  btn: HTMLButtonElement,
+  view: EditorView,
+  action: () => void
+): void {
+  // Prevent stealing editor focus on primary press without firing on right-click
+  btn.onmousedown = (e) => {
+    if (e.button === 0) e.preventDefault();
+  };
+  btn.onclick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    view.dispatch({ effects: closeHoverTooltips });
+    action();
+  };
+}
+
 function createTooltipDom(
+  view: EditorView,
   items: ResolvedReviewItem[],
   callbacks: ReviewOverlayCallbacks
 ): HTMLElement {
@@ -269,10 +291,12 @@ function createTooltipDom(
       card.appendChild(titleEl);
     }
 
-    if (item.kind === "suggestion" && item.resolvedAnchor) {
+    const hasValidReplacement = item.kind === "suggestion" && typeof item.replacement === "string";
+
+    if (hasValidReplacement && item.resolvedAnchor) {
       const diffEl = document.createElement("div");
       diffEl.className = "cm-review-tooltip-diff";
-      const segs = computeInlineDiff(item.resolvedAnchor.matchedText, item.replacement ?? "");
+      const segs = computeInlineDiff(item.resolvedAnchor.matchedText, item.replacement!);
       for (const seg of segs) {
         const s = document.createElement("span");
         if (seg.type === "del") s.className = "diff-del";
@@ -295,29 +319,24 @@ function createTooltipDom(
     actions.className = "cm-review-tooltip-actions";
 
     if (item.kind === "suggestion" && item.resolvedAnchor) {
-      const acceptBtn = document.createElement("button");
-      acceptBtn.type = "button";
-      acceptBtn.className = "cm-review-tip-btn accept";
-      acceptBtn.textContent =
-        (item.replacement ?? "") === "" ? "Accept deletion" : "Accept";
-      acceptBtn.onmousedown = (e) => {
-        e.preventDefault();
-        callbacks.onAccept(item, item.replacement ?? "");
-      };
-      actions.appendChild(acceptBtn);
+      if (hasValidReplacement) {
+        const acceptBtn = document.createElement("button");
+        acceptBtn.type = "button";
+        acceptBtn.className = "cm-review-tip-btn accept";
+        acceptBtn.textContent = item.replacement === "" ? "Accept deletion" : "Accept";
+        wireTooltipButton(acceptBtn, view, () => callbacks.onAccept(item, item.replacement!));
+        actions.appendChild(acceptBtn);
 
-      if (item.alternatives && item.alternatives.length > 0) {
-        for (const alt of item.alternatives.slice(0, 2)) {
-          const altBtn = document.createElement("button");
-          altBtn.type = "button";
-          altBtn.className = "cm-review-tip-btn alt";
-          altBtn.textContent = alt.length > 28 ? `→ "${alt.slice(0, 25)}…"` : `→ "${alt}"`;
-          altBtn.title = `Accept alternative: ${alt}`;
-          altBtn.onmousedown = (e) => {
-            e.preventDefault();
-            callbacks.onAccept(item, alt);
-          };
-          actions.appendChild(altBtn);
+        if (item.alternatives && item.alternatives.length > 0) {
+          for (const alt of item.alternatives.slice(0, 2)) {
+            const altBtn = document.createElement("button");
+            altBtn.type = "button";
+            altBtn.className = "cm-review-tip-btn alt";
+            altBtn.textContent = alt.length > 28 ? `→ "${alt.slice(0, 25)}…"` : `→ "${alt}"`;
+            altBtn.title = `Accept alternative: ${alt}`;
+            wireTooltipButton(altBtn, view, () => callbacks.onAccept(item, alt));
+            actions.appendChild(altBtn);
+          }
         }
       }
 
@@ -325,20 +344,14 @@ function createTooltipDom(
       rejectBtn.type = "button";
       rejectBtn.className = "cm-review-tip-btn reject";
       rejectBtn.textContent = "Reject";
-      rejectBtn.onmousedown = (e) => {
-        e.preventDefault();
-        callbacks.onReject(item);
-      };
+      wireTooltipButton(rejectBtn, view, () => callbacks.onReject(item));
       actions.appendChild(rejectBtn);
     } else {
       const resolveBtn = document.createElement("button");
       resolveBtn.type = "button";
       resolveBtn.className = "cm-review-tip-btn accept";
       resolveBtn.textContent = "Resolve";
-      resolveBtn.onmousedown = (e) => {
-        e.preventDefault();
-        callbacks.onResolve(item);
-      };
+      wireTooltipButton(resolveBtn, view, () => callbacks.onResolve(item));
       actions.appendChild(resolveBtn);
     }
 
@@ -346,10 +359,7 @@ function createTooltipDom(
     openBtn.type = "button";
     openBtn.className = "cm-review-tip-btn ghost";
     openBtn.textContent = "Open in Reviews";
-    openBtn.onmousedown = (e) => {
-      e.preventDefault();
-      callbacks.onSelect(item.id, true);
-    };
+    wireTooltipButton(openBtn, view, () => callbacks.onSelect(item.id, true));
     actions.appendChild(openBtn);
 
     card.appendChild(actions);
@@ -436,7 +446,6 @@ export function createReviewOverlayExtension(
       );
       if (hits.length === 0) return null;
 
-      // Prefer suggestions first, then smallest span
       hits.sort((a, b) => {
         if (a.kind !== b.kind) return a.kind === "suggestion" ? -1 : 1;
         const lenA = (a.resolvedAnchor?.to ?? 0) - (a.resolvedAnchor?.from ?? 0);
@@ -450,15 +459,16 @@ export function createReviewOverlayExtension(
         end: primary.to,
         above: true,
         create: () => ({
-          dom: createTooltipDom(hits, callbacksRef.current),
+          dom: createTooltipDom(view, hits, callbacksRef.current),
         }),
       };
     },
-    { hoverTime: 260 }
+    { hoverTime: 260, hideOnChange: true }
   );
 
   const clickSelectExt = EditorView.domEventHandlers({
     click(event, view) {
+      if (event.button !== 0) return false;
       const st = view.state.field(overlayField);
       if (!st.visible || st.items.length === 0) return false;
       const target = event.target as HTMLElement | null;

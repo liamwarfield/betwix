@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ConfigUpdatePayload, CreateReviewItemInput, ReviewAnchor, ReviewItemStatus, ReviewSeverity } from "../shared/types";
+import type { ConfigUpdatePayload, CreateReviewItemInput } from "../shared/types";
 import {
   createBlogPage,
   deleteLocalImageAsset,
@@ -46,6 +46,7 @@ import {
   clearResolvedReviews,
   deleteReviewItem,
   getDocumentReviews,
+  HttpError,
   listReviewSummaries,
   updateReviewItem,
 } from "./reviews";
@@ -261,20 +262,10 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       return json(addReviewItems(cfg, body.path, list), 201);
     }
     if (pathname === "/api/reviews/item" && method === "PATCH") {
-      const body = await readJsonBody<{
-        path: string;
-        id: string;
-        status?: ReviewItemStatus;
-        comment?: string;
-        title?: string;
-        category?: string;
-        severity?: ReviewSeverity;
-        replacement?: string;
-        alternatives?: string[];
-        anchor?: ReviewAnchor | null;
-        appliedReplacement?: string;
-      }>(req);
-      if (!body.path || !body.id) return errorJson("Missing path or id", 400);
+      const body = await readJsonBody<Record<string, unknown>>(req);
+      if (typeof body.path !== "string" || !body.path || typeof body.id !== "string" || !body.id) {
+        return errorJson("Missing path or id", 400);
+      }
       return json(updateReviewItem(cfg, body.path, body.id, body));
     }
     if (pathname === "/api/reviews/reply" && method === "POST") {
@@ -455,6 +446,9 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
 
     return errorJson(`Not found: ${method} ${pathname}`, 404);
   } catch (err) {
+    if (err instanceof HttpError) {
+      return errorJson(err.message, err.status);
+    }
     return errorJson(err, 500);
   }
 }

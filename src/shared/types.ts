@@ -276,6 +276,7 @@ export interface ResolvedReviewAnchor {
   endLine: number;
   matchedText: string;
   matchType: "exact" | "whitespace";
+  ambiguous: boolean;
   contextBefore: string;
   contextAfter: string;
 }
@@ -289,6 +290,7 @@ export interface DocumentReviewsResponse {
   documentPath: string;
   reviewFilePath: string;
   items: ResolvedReviewItem[];
+  parseError?: string;
 }
 
 export interface DocumentReviewsSummary {
