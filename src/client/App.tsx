@@ -20,7 +20,12 @@ import type {
   ReviewItem,
   TwylaStatus,
 } from "../shared/types";
-import { resolveReviewAnchor, resolveReviewItems } from "../shared/reviewAnchor";
+import type { ChangeDesc } from "@codemirror/state";
+import {
+  buildResolvedAnchorFromRange,
+  resolveReviewAnchor,
+  resolveReviewItems,
+} from "../shared/reviewAnchor";
 import { api, SaveConflictError } from "./api";
 import { EditorPane, type EditorHandle } from "./components/EditorPane";
 import { MediaPanel } from "./components/MediaPanel";
@@ -78,6 +83,11 @@ export const App: React.FC = () => {
     items: ReviewItem[];
     parseError?: string;
   }>({ path: null, items: [] });
+  // Live CodeMirror-mapped character ranges for open comments so edits inside/around a
+  // commented passage keep the comment anchored (Google Docs behavior) instead of detaching it.
+  const [liveCommentSpans, setLiveCommentSpans] = useState<
+    Record<string, { from: number; to: number }>
+  >({});
   const [reviewsLoading, setReviewsLoading] = useState(false);
   const [reviewSummaries, setReviewSummaries] = useState<Record<string, DocumentReviewsSummary>>({});
   const [selectedReviewId, setSelectedReviewId] = useState<string | null>(null);
@@ -121,12 +131,14 @@ export const App: React.FC = () => {
   const contentRef = useRef(content);
   const savedContentRef = useRef(savedContent);
   const reviewStateRef = useRef(reviewState);
+  const liveCommentSpansRef = useRef(liveCommentSpans);
   const activeConflictTotalRef = useRef(activeConflictTotal);
   const inFlightReviewIdsRef = useRef<Set<string>>(new Set());
   activeDocRef.current = activeDoc;
   contentRef.current = content;
   savedContentRef.current = savedContent;
   reviewStateRef.current = reviewState;
+  liveCommentSpansRef.current = liveCommentSpans;
   activeConflictTotalRef.current = activeConflictTotal;
 
   const dirty = activeDoc !== null && content !== savedContent;
@@ -136,10 +148,24 @@ export const App: React.FC = () => {
   const activeReviewParseError =
     activeDoc && reviewState.path === activeDoc.path ? reviewState.parseError : undefined;
 
-  const resolvedReviews = useMemo(
-    () => resolveReviewItems(content, activeRawReviews),
-    [content, activeRawReviews]
-  );
+  const resolvedReviews = useMemo(() => {
+    const base = resolveReviewItems(content, activeRawReviews);
+    if (Object.keys(liveCommentSpans).length === 0) return base;
+    return base.map((item) => {
+      if (item.kind !== "comment" || item.status !== "open" || !item.anchor?.quote) {
+        return item;
+      }
+      const live = liveCommentSpans[item.id];
+      if (!live) return item;
+      const mapped = buildResolvedAnchorFromRange(content, live.from, live.to);
+      if (!mapped) return item;
+      return {
+        ...item,
+        resolvedAnchor: mapped,
+        outdated: false,
+      };
+    });
+  }, [content, activeRawReviews, liveCommentSpans]);
 
   const openReviewCount = useMemo(
     () => resolvedReviews.filter((r) => r.status === "open").length,
@@ -228,6 +254,65 @@ export const App: React.FC = () => {
     (docPath: string, items: ReviewItem[], parseError?: string) => {
       if (activeDocRef.current?.path !== docPath) return;
       setReviewState({ path: docPath, items, parseError });
+      // Seed live mapped spans for any open anchored comment that doesn't have one yet
+      const docText = editorRef.current?.getDocText() ?? contentRef.current;
+      const resolved = resolveReviewItems(docText, items);
+      setLiveCommentSpans((prev) => {
+        const next: Record<string, { from: number; to: number }> = {};
+        for (const it of resolved) {
+          if (it.kind !== "comment" || it.status !== "open" || !it.anchor?.quote) continue;
+          if (prev[it.id]) {
+            next[it.id] = prev[it.id];
+          } else if (it.resolvedAnchor) {
+            next[it.id] = { from: it.resolvedAnchor.from, to: it.resolvedAnchor.to };
+          }
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleEditorChange = useCallback(
+    (nextText: string, changes?: ChangeDesc, isFullReplace?: boolean) => {
+      setContent(nextText);
+      if (!changes || changes.empty) return;
+      if (isFullReplace) {
+        // Re-seed from fresh resolution after full-document operations like Wrap 80 or Reload
+        const curItems =
+          activeDocRef.current && reviewStateRef.current.path === activeDocRef.current.path
+            ? reviewStateRef.current.items
+            : [];
+        const resolved = resolveReviewItems(nextText, curItems);
+        const reseeded: Record<string, { from: number; to: number }> = {};
+        for (const it of resolved) {
+          if (it.kind === "comment" && it.status === "open" && it.resolvedAnchor) {
+            reseeded[it.id] = { from: it.resolvedAnchor.from, to: it.resolvedAnchor.to };
+          }
+        }
+        setLiveCommentSpans(reseeded);
+        return;
+      }
+      setLiveCommentSpans((prev) => {
+        const keys = Object.keys(prev);
+        if (keys.length === 0) return prev;
+        const next: Record<string, { from: number; to: number }> = {};
+        let changed = false;
+        for (const id of keys) {
+          const span = prev[id];
+          // Map start forward on edge inserts (assoc=1) and end backward on trailing inserts
+          // (assoc=-1) while expanding naturally when typing inside the commented range.
+          const nextFrom = changes.mapPos(span.from, 1);
+          const nextTo = changes.mapPos(span.to, -1);
+          if (nextFrom < nextTo) {
+            next[id] = { from: nextFrom, to: nextTo };
+            if (nextFrom !== span.from || nextTo !== span.to) changed = true;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
     },
     []
   );
@@ -261,6 +346,7 @@ export const App: React.FC = () => {
         setActiveConflictTotal(0);
         setSelectedReviewId(null);
         setReviewState({ path: relPath, items: [] });
+        setLiveCommentSpans({});
         void api
           .getDocumentReviews(relPath)
           .then((res) => {
@@ -404,6 +490,50 @@ export const App: React.FC = () => {
       setPreMergeContent(null);
       setMergeTargetDiskDoc(null);
       void refreshFiles();
+
+      // Persist updated anchors for any open comments whose text was edited in-place,
+      // so they stay anchored across page reloads and future agent passes.
+      const savedLf = content.replace(/\r\n?/g, "\n");
+      const curState = reviewStateRef.current;
+      const spans = liveCommentSpansRef.current;
+      if (curState.path === activeDoc.path) {
+        const updates: Array<{ id: string; anchor: { quote: string; before?: string; after?: string; lineHint: number } }> = [];
+        for (const it of curState.items) {
+          if (it.kind !== "comment" || it.status !== "open" || !it.anchor?.quote) continue;
+          const span = spans[it.id];
+          if (!span) continue;
+          const mapped = buildResolvedAnchorFromRange(savedLf, span.from, span.to);
+          if (!mapped) continue;
+          if (mapped.matchedText !== it.anchor.quote || mapped.line !== it.anchor.lineHint) {
+            const before = savedLf.slice(Math.max(0, mapped.from - 24), mapped.from);
+            const after = savedLf.slice(mapped.to, Math.min(savedLf.length, mapped.to + 24));
+            updates.push({
+              id: it.id,
+              anchor: {
+                quote: mapped.matchedText,
+                ...(before ? { before } : {}),
+                ...(after ? { after } : {}),
+                lineHint: mapped.line,
+              },
+            });
+          }
+        }
+        if (updates.length > 0) {
+          const docPath = activeDoc.path;
+          void (async () => {
+            let latest: ReviewItem[] | null = null;
+            for (const u of updates) {
+              try {
+                const res = await api.updateReviewItem(docPath, u.id, { anchor: u.anchor });
+                latest = res.items;
+              } catch {
+                // ignore individual anchor sync errors
+              }
+            }
+            if (latest) setReviewsForPath(docPath, latest);
+          })();
+        }
+      }
     } catch (err) {
       if (err instanceof SaveConflictError) {
         setExternalDiskDoc(err.disk);
@@ -902,6 +1032,7 @@ export const App: React.FC = () => {
     setActiveConflictTotal(0);
     setSelectedReviewId(null);
     setReviewState({ path: created.path, items: [] });
+    setLiveCommentSpans({});
     showToast(`Created ${created.path}`);
   };
 
@@ -1031,7 +1162,7 @@ export const App: React.FC = () => {
             selectedReviewId={selectedReviewId}
             showReviewOverlays={showReviewOverlays && activeConflictTotal === 0}
             style={{ width: `${splitPercent}%` }}
-            onChange={setContent}
+            onChange={handleEditorChange}
             onSave={() => void handleSave()}
             onToggleAutoSave={() =>
               setAutoSave((v) => {

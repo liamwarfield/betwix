@@ -1,5 +1,5 @@
 import React, { useEffect, useImperativeHandle, useRef } from "react";
-import { EditorState, StateEffect, StateField } from "@codemirror/state";
+import { EditorState, StateEffect, StateField, type ChangeDesc } from "@codemirror/state";
 import {
   EditorView,
   drawSelection,
@@ -72,7 +72,7 @@ interface EditorPaneProps {
   selectedReviewId: string | null;
   showReviewOverlays: boolean;
   style?: React.CSSProperties;
-  onChange: (next: string) => void;
+  onChange: (next: string, changes?: ChangeDesc, isFullReplace?: boolean) => void;
   onSave: () => void;
   onToggleAutoSave: () => void;
   onWrapLines: () => void;
@@ -353,7 +353,14 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
             }
             if (update.docChanged && !suppressChangeRef.current) {
               const nextText = update.state.doc.toString();
-              onChangeRef.current(nextText);
+              const startLen = update.startState.doc.length;
+              let isFullReplace = false;
+              if (startLen > 0) {
+                update.changes.iterChangedRanges((fromA, toA) => {
+                  if (fromA === 0 && toA === startLen) isFullReplace = true;
+                });
+              }
+              onChangeRef.current(nextText, update.changes, isFullReplace);
 
               for (const tr of update.transactions) {
                 for (const e of tr.effects) {

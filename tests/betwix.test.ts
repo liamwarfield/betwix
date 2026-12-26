@@ -20,7 +20,12 @@ import { threeWayMergeText } from "../src/server/merge";
 import { checkTypstGrammar } from "../src/server/grammar";
 import { buildMediaInventory } from "../src/server/media";
 import { commitAndPushBlog, getGitStatus, runBlogDeploy } from "../src/server/workflow";
-import { computeInlineDiff, resolveReviewAnchor, resolveReviewItems } from "../src/shared/reviewAnchor";
+import {
+  buildResolvedAnchorFromRange,
+  computeInlineDiff,
+  resolveReviewAnchor,
+  resolveReviewItems,
+} from "../src/shared/reviewAnchor";
 import {
   addReviewItems,
   addReviewReply,
@@ -703,6 +708,45 @@ describe("Agent reviews (Google Docs-style comments & suggestions)", () => {
     // Far hint-only short match (lineHint 402 vs "bits" on line 1) -> rejected (null)
     const farHintDoc = "Only bits on line 1.\n" + "filler line\n".repeat(410);
     expect(resolveReviewAnchor(farHintDoc, { quote: "its", lineHint: 402 })).toBeNull();
+
+    // Comments keep unique quote anchored even if surrounding `before`/`after` text changed,
+    // while suggestions still require context to match strictly.
+    const editedNeighborDoc = "Changed intro. Unique commented phrase. Changed outro.\n";
+    const [commentAfterNeighborEdit, suggestionAfterNeighborEdit] = resolveReviewItems(
+      editedNeighborDoc,
+      [
+        {
+          id: "c_keep",
+          kind: "comment",
+          status: "open",
+          author: "Gemini",
+          comment: "Keep anchored",
+          anchor: { quote: "Unique commented phrase.", before: "Old intro. " },
+          createdAt: "2026-12-26T00:00:00.000Z",
+          replies: [],
+        },
+        {
+          id: "s_strict",
+          kind: "suggestion",
+          status: "open",
+          author: "Gemini",
+          comment: "Strict",
+          anchor: { quote: "Unique commented phrase.", before: "Old intro. " },
+          replacement: "Replaced.",
+          createdAt: "2026-12-26T00:00:00.000Z",
+          replies: [],
+        },
+      ]
+    );
+    expect(commentAfterNeighborEdit.outdated).toBe(false);
+    expect(commentAfterNeighborEdit.resolvedAnchor?.matchedText).toBe("Unique commented phrase.");
+    expect(suggestionAfterNeighborEdit.outdated).toBe(true);
+
+    // Live mapped range updates cleanly when typing inside a commented span
+    const liveDoc = '#image("/assets/p/a.png", alt: "Screenshot")\n';
+    const liveMapped = buildResolvedAnchorFromRange(liveDoc, 0, liveDoc.length - 1);
+    expect(liveMapped?.matchedText).toBe('#image("/assets/p/a.png", alt: "Screenshot")');
+    expect(liveMapped?.line).toBe(1);
 
     // Whitespace-only `before: " "` still matches after reflow turns space into newline
     const wsBeforeDoc = "Previous line\nword here.\n";

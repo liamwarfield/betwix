@@ -230,7 +230,8 @@ function extractContext(docText: string, from: number, to: number): {
 function resolveWithLineStarts(
   docText: string,
   anchor: ReviewAnchor | null,
-  lineStarts: number[]
+  lineStarts: number[],
+  strictContext = true
 ): ResolvedReviewAnchor | null {
   if (!anchor || typeof anchor.quote !== "string" || anchor.quote.length === 0) {
     return null;
@@ -275,13 +276,18 @@ function resolveWithLineStarts(
     scoreCandidate(docText, c, anchor, lineStarts)
   );
 
-  // Every supplied context side (before and/or after) must match; if a side contradicts,
-  // the original passage was edited and we must NOT silently move to an unrelated copy.
-  const eligible = hasContext
+  // Every supplied context side (before and/or after) must match for suggestions;
+  // for comments (which never auto-edit text), allow a unique quote match even if surrounding
+  // context words were edited.
+  let eligible = hasContext
     ? scored.filter((c) => (!hasBefore || c.beforeMatched) && (!hasAfter || c.afterMatched))
     : scored;
   if (eligible.length === 0) {
-    return null;
+    if (!strictContext && scored.length === 1) {
+      eligible = scored;
+    } else {
+      return null;
+    }
   }
 
   eligible.sort((a, b) => b.score - a.score || a.from - b.from);
@@ -320,12 +326,44 @@ function resolveWithLineStarts(
   };
 }
 
+export function buildResolvedAnchorFromRange(
+  docText: string,
+  from: number,
+  to: number
+): ResolvedReviewAnchor | null {
+  const normalizedDoc = docText.replace(/\r\n?/g, "\n");
+  const a = Math.max(0, Math.min(from, normalizedDoc.length));
+  const b = Math.max(a, Math.min(to, normalizedDoc.length));
+  if (a >= b) return null;
+  const lineStarts = buildLineStarts(normalizedDoc);
+  const line = offsetToLine(lineStarts, a);
+  const endLine = offsetToLine(lineStarts, Math.max(a, b - 1));
+  const { contextBefore, contextAfter } = extractContext(normalizedDoc, a, b);
+  return {
+    from: a,
+    to: b,
+    line,
+    endLine,
+    matchedText: normalizedDoc.slice(a, b),
+    matchType: "exact",
+    ambiguous: false,
+    contextBefore,
+    contextAfter,
+  };
+}
+
 export function resolveReviewAnchor(
   docText: string,
-  anchor: ReviewAnchor | null
+  anchor: ReviewAnchor | null,
+  opts?: { strictContext?: boolean }
 ): ResolvedReviewAnchor | null {
   if (!anchor || !anchor.quote) return null;
-  return resolveWithLineStarts(docText, anchor, buildLineStarts(docText));
+  return resolveWithLineStarts(
+    docText,
+    anchor,
+    buildLineStarts(docText),
+    opts?.strictContext ?? true
+  );
 }
 
 export function resolveReviewItems(docText: string, items: ReviewItem[]): ResolvedReviewItem[] {
@@ -342,7 +380,12 @@ export function resolveReviewItems(docText: string, items: ReviewItem[]): Resolv
         }
       : null;
     const resolvedAnchor = normalizedAnchor
-      ? resolveWithLineStarts(normalizedDoc, normalizedAnchor, lineStarts)
+      ? resolveWithLineStarts(
+          normalizedDoc,
+          normalizedAnchor,
+          lineStarts,
+          item.kind === "suggestion"
+        )
       : null;
     return {
       ...item,
