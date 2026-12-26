@@ -565,13 +565,21 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
                 <>
                   <button
                     className="btn btn-sm btn-review-accept"
-                    disabled={isBusy || mergeActive || item.outdated || !item.resolvedAnchor}
+                    disabled={
+                      isBusy ||
+                      mergeActive ||
+                      item.outdated ||
+                      !item.resolvedAnchor ||
+                      item.resolvedAnchor.ambiguous
+                    }
                     title={
                       mergeActive
                         ? "Resolve inline merge conflicts before accepting suggestions"
                         : item.outdated
                           ? "Cannot auto-apply: quoted text changed in document"
-                          : "Apply this suggested edit (Ctrl+Z to undo & reopen)"
+                          : item.resolvedAnchor?.ambiguous
+                            ? "Cannot auto-apply: quote matches multiple passages without context hints"
+                            : "Apply this suggested edit (Ctrl+Z to undo & reopen)"
                     }
                     onClick={() =>
                       void runAction(item.id, () => onAcceptSuggestion(item, item.replacement!))
@@ -585,11 +593,19 @@ export const ReviewsPanel: React.FC<ReviewsPanelProps> = ({
                     <button
                       key={idx}
                       className="btn btn-sm"
-                      disabled={isBusy || mergeActive || item.outdated || !item.resolvedAnchor}
+                      disabled={
+                        isBusy ||
+                        mergeActive ||
+                        item.outdated ||
+                        !item.resolvedAnchor ||
+                        item.resolvedAnchor.ambiguous
+                      }
                       title={
                         mergeActive
                           ? "Resolve inline merge conflicts before accepting suggestions"
-                          : `Apply alternative replacement: "${alt}"`
+                          : item.resolvedAnchor?.ambiguous
+                            ? "Cannot auto-apply: quote matches multiple passages without context hints"
+                            : `Apply alternative replacement: "${alt}"`
                       }
                       onClick={() =>
                         void runAction(item.id, () => onAcceptSuggestion(item, alt))

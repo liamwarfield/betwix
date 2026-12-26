@@ -19,7 +19,7 @@ import { reflowTypstProse } from "../src/shared/typstWrap";
 import { threeWayMergeText } from "../src/server/merge";
 import { checkTypstGrammar } from "../src/server/grammar";
 import { buildMediaInventory } from "../src/server/media";
-import { commitAndPushBlog, runBlogDeploy } from "../src/server/workflow";
+import { commitAndPushBlog, getGitStatus, runBlogDeploy } from "../src/server/workflow";
 import { computeInlineDiff, resolveReviewAnchor, resolveReviewItems } from "../src/shared/reviewAnchor";
 import {
   addReviewItems,
@@ -689,6 +689,37 @@ describe("Agent reviews (Google Docs-style comments & suggestions)", () => {
       })
     ).toBeNull();
 
+    // One-sided contradiction: `after` matches (" tail") while `before` contradicts -> must NOT match
+    const partialContraDoc = "See its tail first.\n\nThe dog wagged their tail.\n";
+    expect(
+      resolveReviewAnchor(partialContraDoc, {
+        quote: "its",
+        before: "The dog wagged ",
+        after: " tail",
+        lineHint: 3,
+      })
+    ).toBeNull();
+
+    // Far hint-only short match (lineHint 402 vs "bits" on line 1) -> rejected (null)
+    const farHintDoc = "Only bits on line 1.\n" + "filler line\n".repeat(410);
+    expect(resolveReviewAnchor(farHintDoc, { quote: "its", lineHint: 402 })).toBeNull();
+
+    // Whitespace-only `before: " "` still matches after reflow turns space into newline
+    const wsBeforeDoc = "Previous line\nword here.\n";
+    const wsBeforeRes = resolveReviewAnchor(wsBeforeDoc, { quote: "word", before: " " });
+    expect(wsBeforeRes).not.toBeNull();
+    expect(wsBeforeRes!.line).toBe(2);
+
+    // Long posts with >200 occurrences still resolve the right later match
+    const longDoc = Array.from({ length: 260 }, (_, i) => `line ${i + 1} the item`).join("\n") + "\n";
+    const lateMatch = resolveReviewAnchor(longDoc, {
+      quote: "the",
+      before: "line 251 ",
+      lineHint: 251,
+    });
+    expect(lateMatch).not.toBeNull();
+    expect(lateMatch!.line).toBe(251);
+
     // Wrapped match with matching context + lineHint beats unrelated exact match elsewhere
     const wrappedDoc = [
       "Betwix adds agent",
@@ -949,7 +980,7 @@ describe("Agent reviews (Google Docs-style comments & suggestions)", () => {
     }
   });
 
-  test("commitAndPushBlog excludes .betwix/ reviews even when not gitignored", async () => {
+  test("commitAndPushBlog excludes .betwix/ reviews whether gitignored or not, and getGitStatus stays clean", async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "betwix-commit-exclude-"));
     const git = (...args: string[]) =>
       Bun.spawnSync(
@@ -974,12 +1005,27 @@ describe("Agent reviews (Google Docs-style comments & suggestions)", () => {
         { kind: "comment", comment: "Private editorial note", anchor: null },
       ]);
 
-      const commitRes = await commitAndPushBlog(tmpCfg, { message: "Add post", push: false });
-      expect(commitRes.ok).toBe(true);
+      // Case 1: .betwix/ NOT gitignored (unborn HEAD -> initial commit)
+      const commit1 = await commitAndPushBlog(tmpCfg, { message: "Add post", push: false });
+      expect(commit1.ok).toBe(true);
 
-      const committedFiles = git("ls-tree", "-r", "--name-only", "HEAD").stdout.toString();
-      expect(committedFiles).toContain("content/post.typ");
-      expect(committedFiles).not.toContain(".betwix/");
+      const committed1 = git("ls-tree", "-r", "--name-only", "HEAD").stdout.toString();
+      expect(committed1).toContain("content/post.typ");
+      expect(committed1).not.toContain(".betwix/");
+
+      // getGitStatus treats untracked .betwix/ as clean
+      const status1 = await getGitStatus(tmpCfg);
+      expect(status1.clean).toBe(true);
+
+      // Case 2: .betwix/ IS gitignored (existing HEAD -> follow-up commit must succeed!)
+      fs.writeFileSync(path.join(tmpRoot, ".gitignore"), ".betwix/\n", "utf8");
+      fs.writeFileSync(path.join(tmpRoot, "content", "post.typ"), "Hello world.\n", "utf8");
+      const commit2 = await commitAndPushBlog(tmpCfg, { message: "Update post", push: false });
+      expect(commit2.ok).toBe(true);
+
+      const committed2 = git("ls-tree", "-r", "--name-only", "HEAD").stdout.toString();
+      expect(committed2).toContain(".gitignore");
+      expect(committed2).not.toContain(".betwix/");
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

@@ -640,27 +640,47 @@ export const App: React.FC = () => {
         showToast("Cannot apply suggestion: quoted text no longer matches document");
         return;
       }
+      if (freshAnchor.ambiguous) {
+        showToast("Ambiguous anchor — quote matches multiple passages; apply manually or add context");
+        return;
+      }
 
+      const normalizedReplacement = replacementText.replace(/\r\n?/g, "\n");
       inFlightReviewIdsRef.current.add(item.id);
-      editorRef.current?.applyReviewSuggestion(freshAnchor.from, freshAnchor.to, replacementText, {
-        id: liveItem.id,
-        docPath: cur.path,
-      });
       try {
+        // Persist acceptance FIRST so a failed PATCH never mutates the editor or risks undoing user typing
         const res = await api.updateReviewItem(cur.path, liveItem.id, {
           status: "accepted",
-          appliedReplacement: replacementText,
+          appliedReplacement: normalizedReplacement,
         });
+
+        // Re-verify document & anchor after the async PATCH in case the user switched files or edited the quote
+        if (activeDocRef.current?.path !== cur.path) {
+          void api.updateReviewItem(cur.path, liveItem.id, { status: "open" }).catch(() => {});
+          return;
+        }
+        const postPatchDocText =
+          editorRef.current?.getDocText() ?? contentRef.current.replace(/\r\n?/g, "\n");
+        const postPatchAnchor = resolveReviewAnchor(postPatchDocText, liveItem.anchor);
+        if (!postPatchAnchor || postPatchAnchor.ambiguous) {
+          const reopened = await api
+            .updateReviewItem(cur.path, liveItem.id, { status: "open" })
+            .catch(() => null);
+          if (reopened) setReviewsForPath(cur.path, reopened.items, reopened.parseError);
+          showToast("Skipped applying suggestion because the passage changed during save");
+          return;
+        }
+
+        editorRef.current?.applyReviewSuggestion(
+          postPatchAnchor.from,
+          postPatchAnchor.to,
+          normalizedReplacement,
+          { id: liveItem.id, docPath: cur.path }
+        );
         setReviewsForPath(cur.path, res.items, res.parseError);
         void refreshReviewSummaries();
         showToast("Accepted suggestion — save to write file (Ctrl+Z undoes & reopens)");
       } catch (err) {
-        // Roll back the editor edit if persisting status failed
-        if (activeDocRef.current?.path === cur.path) {
-          revertingAcceptIdsRef.current.add(liveItem.id);
-          editorRef.current?.undoLastEdit();
-          revertingAcceptIdsRef.current.delete(liveItem.id);
-        }
         showToast(`Failed to accept suggestion: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
         inFlightReviewIdsRef.current.delete(item.id);
@@ -679,8 +699,12 @@ export const App: React.FC = () => {
           void refreshReviewSummaries();
           showToast("Undid accepted suggestion and reopened it");
         })
-        .catch(() => {
-          // ignore if item was deleted
+        .catch((err) => {
+          showToast(
+            `Undid edit, but failed to reopen suggestion: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
         });
     },
     [refreshReviewSummaries, setReviewsForPath, showToast]
@@ -694,11 +718,15 @@ export const App: React.FC = () => {
           setReviewsForPath(docPath, res.items, res.parseError);
           void refreshReviewSummaries();
         })
-        .catch(() => {
-          // ignore if item was deleted
+        .catch((err) => {
+          showToast(
+            `Redid edit, but failed to mark suggestion accepted: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
         });
     },
-    [refreshReviewSummaries, setReviewsForPath]
+    [refreshReviewSummaries, setReviewsForPath, showToast]
   );
 
   const handleRejectReviewSuggestion = useCallback(

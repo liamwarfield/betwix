@@ -539,18 +539,20 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
       ) {
         const view = viewRef.current;
         if (!view) return;
+        const normalizedInsert = insert.replace(/\r\n?/g, "\n");
         const max = view.state.doc.length;
         const a = Math.max(0, Math.min(from, max));
         const b = Math.max(a, Math.min(to, max));
+        const anchor = a + normalizedInsert.length;
         view.dispatch({
-          changes: { from: a, to: b, insert },
-          selection: { anchor: a + insert.length },
+          changes: { from: a, to: b, insert: normalizedInsert },
+          selection: { anchor },
           effects: [
             EditorView.scrollIntoView(a, { y: "center" }),
             acceptedSuggestionEffect.of({
               id: meta.id,
               docPath: meta.docPath,
-              appliedReplacement: insert,
+              appliedReplacement: normalizedInsert,
               phase: "apply",
             }),
           ],

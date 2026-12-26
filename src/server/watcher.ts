@@ -9,6 +9,7 @@ const WATCHED_EXTS = new Set([".typ", ".scss", ".sass", ".css", ".ts", ".js", ".
 interface WatchedDirEntry {
   watcher: fs.FSWatcher;
   ino: number;
+  birthtimeMs: number;
 }
 
 /**
@@ -72,7 +73,7 @@ export class BlogFileWatcher {
       if (dir !== path.resolve(parentDir) && !dir.startsWith(prefix)) continue;
       try {
         const st = fs.statSync(dir);
-        if (!st.isDirectory() || st.ino !== entry.ino) {
+        if (!st.isDirectory() || st.ino !== entry.ino || st.birthtimeMs !== entry.birthtimeMs) {
           this.evictDir(dir);
         }
       } catch {
@@ -199,8 +200,8 @@ export class BlogFileWatcher {
 
     const existing = this.watchedDirs.get(resolved);
     if (existing) {
-      if (existing.ino === stat.ino) return;
-      // Directory was deleted and recreated with a new inode -> replace stale watcher
+      if (existing.ino === stat.ino && existing.birthtimeMs === stat.birthtimeMs) return;
+      // Directory was deleted and recreated (new inode or birthtime) -> replace stale watcher
       this.evictDir(resolved);
     }
 
@@ -209,7 +210,11 @@ export class BlogFileWatcher {
       watcher.on("error", () => {
         this.evictDir(resolved);
       });
-      this.watchedDirs.set(resolved, { watcher, ino: stat.ino });
+      this.watchedDirs.set(resolved, {
+        watcher,
+        ino: stat.ino,
+        birthtimeMs: stat.birthtimeMs,
+      });
     } catch {
       // ignore unwatched dir errors
     }

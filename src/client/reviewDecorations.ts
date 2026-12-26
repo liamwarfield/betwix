@@ -319,7 +319,7 @@ function createTooltipDom(
     actions.className = "cm-review-tooltip-actions";
 
     if (item.kind === "suggestion" && item.resolvedAnchor) {
-      if (hasValidReplacement) {
+      if (hasValidReplacement && !item.resolvedAnchor.ambiguous) {
         const acceptBtn = document.createElement("button");
         acceptBtn.type = "button";
         acceptBtn.className = "cm-review-tip-btn accept";

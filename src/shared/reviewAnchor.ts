@@ -101,7 +101,7 @@ function findWhitespaceMatches(docText: string, quote: string): CandidateMatch[]
   const re = new RegExp(pattern, "g");
   const matches: CandidateMatch[] = [];
   let m: RegExpExecArray | null;
-  while ((m = re.exec(docText)) !== null && matches.length < 200) {
+  while ((m = re.exec(docText)) !== null && matches.length < 2000) {
     let from = m.index;
     let to = m.index + m[0].length;
 
@@ -153,8 +153,30 @@ function findWhitespaceMatches(docText: string, quote: string): CandidateMatch[]
 
 interface ScoredCandidate extends CandidateMatch {
   score: number;
-  contextMatched: boolean;
+  beforeMatched: boolean;
+  afterMatched: boolean;
   line: number;
+}
+
+function contextSideMatches(
+  actual: string,
+  expected: string,
+  side: "before" | "after"
+): { matched: boolean; exact: boolean } {
+  if (side === "before" ? actual.endsWith(expected) : actual.startsWith(expected)) {
+    return { matched: true, exact: true };
+  }
+  const normExpected = normalizeWs(expected);
+  if (!normExpected) {
+    // Whitespace-only context (e.g. a single space that became a newline after wrapping)
+    const edgeChar = side === "before" ? actual.slice(-1) : actual.slice(0, 1);
+    return { matched: edgeChar.length > 0 && /^\s$/.test(edgeChar), exact: false };
+  }
+  const normActual = normalizeWs(actual);
+  const matched = side === "before"
+    ? normActual.endsWith(normExpected)
+    : normActual.startsWith(normExpected);
+  return { matched, exact: false };
 }
 
 function scoreCandidate(
@@ -164,36 +186,21 @@ function scoreCandidate(
   lineStarts: number[]
 ): ScoredCandidate {
   let score = cand.matchType === "exact" ? 100 : 0;
-  let contextMatched = false;
+  let beforeMatched = false;
+  let afterMatched = false;
 
   if (anchor.before && anchor.before.length > 0) {
     const rawBefore = docText.slice(Math.max(0, cand.from - anchor.before.length - 16), cand.from);
-    if (rawBefore.endsWith(anchor.before)) {
-      score += 1000;
-      contextMatched = true;
-    } else {
-      const normExpected = normalizeWs(anchor.before);
-      const normActual = normalizeWs(rawBefore);
-      if (normExpected && normActual.endsWith(normExpected)) {
-        score += 650;
-        contextMatched = true;
-      }
-    }
+    const res = contextSideMatches(rawBefore, anchor.before, "before");
+    beforeMatched = res.matched;
+    if (res.matched) score += res.exact ? 1000 : 650;
   }
 
   if (anchor.after && anchor.after.length > 0) {
     const rawAfter = docText.slice(cand.to, Math.min(docText.length, cand.to + anchor.after.length + 16));
-    if (rawAfter.startsWith(anchor.after)) {
-      score += 1000;
-      contextMatched = true;
-    } else {
-      const normExpected = normalizeWs(anchor.after);
-      const normActual = normalizeWs(rawAfter);
-      if (normExpected && normActual.startsWith(normExpected)) {
-        score += 650;
-        contextMatched = true;
-      }
-    }
+    const res = contextSideMatches(rawAfter, anchor.after, "after");
+    afterMatched = res.matched;
+    if (res.matched) score += res.exact ? 1000 : 650;
   }
 
   const line = offsetToLine(lineStarts, cand.from);
@@ -202,7 +209,7 @@ function scoreCandidate(
     score += 500 / (1 + dist);
   }
 
-  return { ...cand, score, contextMatched, line };
+  return { ...cand, score, beforeMatched, afterMatched, line };
 }
 
 function extractContext(docText: string, from: number, to: number): {
@@ -235,7 +242,7 @@ function resolveWithLineStarts(
   // Collect exact matches
   let searchFrom = 0;
   let exactCount = 0;
-  while (searchFrom <= docText.length && exactCount < 200) {
+  while (searchFrom <= docText.length && exactCount < 2000) {
     const idx = docText.indexOf(quote, searchFrom);
     if (idx === -1) break;
     const from = idx;
@@ -258,9 +265,9 @@ function resolveWithLineStarts(
 
   if (pool.size === 0) return null;
 
-  const hasContext = Boolean(
-    (anchor.before && anchor.before.length > 0) || (anchor.after && anchor.after.length > 0)
-  );
+  const hasBefore = Boolean(anchor.before && anchor.before.length > 0);
+  const hasAfter = Boolean(anchor.after && anchor.after.length > 0);
+  const hasContext = hasBefore || hasAfter;
   const hasLineHint =
     typeof anchor.lineHint === "number" && Number.isFinite(anchor.lineHint) && anchor.lineHint > 0;
 
@@ -268,10 +275,11 @@ function resolveWithLineStarts(
     scoreCandidate(docText, c, anchor, lineStarts)
   );
 
-  // If explicit before/after context was supplied, require at least one candidate to match context;
-  // otherwise the original passage was edited and we must mark the item outdated instead of silently
-  // moving to an unrelated copy of `quote`.
-  const eligible = hasContext ? scored.filter((c) => c.contextMatched) : scored;
+  // Every supplied context side (before and/or after) must match; if a side contradicts,
+  // the original passage was edited and we must NOT silently move to an unrelated copy.
+  const eligible = hasContext
+    ? scored.filter((c) => (!hasBefore || c.beforeMatched) && (!hasAfter || c.afterMatched))
+    : scored;
   if (eligible.length === 0) {
     return null;
   }
@@ -279,10 +287,23 @@ function resolveWithLineStarts(
   eligible.sort((a, b) => b.score - a.score || a.from - b.from);
   const best = eligible[0];
 
+  // Guard against hint-only matches jumping far across the document to an unrelated substring
+  // (e.g. quote "its" hinted at line 402 matching inside "bits" on line 1).
+  let farHintMismatch = false;
+  if (!hasContext && hasLineHint) {
+    const dist = Math.abs(best.line - anchor.lineHint!);
+    if (dist > 40) {
+      if (quote.length < 24) {
+        return null;
+      }
+      farHintMismatch = true;
+    }
+  }
+
   const tiedAtTop =
     eligible.length > 1 && Math.abs(eligible[1].score - best.score) < 1e-6;
   const ambiguous =
-    tiedAtTop || (eligible.length > 1 && !hasContext && !hasLineHint);
+    farHintMismatch || tiedAtTop || (eligible.length > 1 && !hasContext && !hasLineHint);
 
   const endLine = offsetToLine(lineStarts, Math.max(best.from, best.to - 1));
   const { contextBefore, contextAfter } = extractContext(docText, best.from, best.to);

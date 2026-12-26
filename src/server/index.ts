@@ -247,16 +247,12 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       return json(getDocumentReviews(cfg, relPath));
     }
     if (pathname === "/api/reviews" && method === "POST") {
-      const body = await readJsonBody<{
-        path: string;
-        item?: CreateReviewItemInput;
-        items?: CreateReviewItemInput[];
-      }>(req);
-      if (!body.path) return errorJson("Missing path", 400);
+      const body = await readJsonBody<Record<string, unknown>>(req);
+      if (typeof body.path !== "string" || !body.path) return errorJson("Missing path", 400);
       const list = Array.isArray(body.items)
-        ? body.items
+        ? (body.items as CreateReviewItemInput[])
         : body.item
-          ? [body.item]
+          ? [body.item as CreateReviewItemInput]
           : [];
       if (list.length === 0) return errorJson("Missing item or items array", 400);
       return json(addReviewItems(cfg, body.path, list), 201);
@@ -269,25 +265,33 @@ async function handleApi(req: Request, url: URL): Promise<Response> {
       return json(updateReviewItem(cfg, body.path, body.id, body));
     }
     if (pathname === "/api/reviews/reply" && method === "POST") {
-      const body = await readJsonBody<{
-        path: string;
-        id: string;
-        author?: string;
-        text: string;
-      }>(req);
-      if (!body.path || !body.id || typeof body.text !== "string") {
+      const body = await readJsonBody<Record<string, unknown>>(req);
+      if (
+        typeof body.path !== "string" ||
+        !body.path ||
+        typeof body.id !== "string" ||
+        !body.id ||
+        typeof body.text !== "string"
+      ) {
         return errorJson("Missing path, id, or text", 400);
       }
-      return json(addReviewReply(cfg, body.path, body.id, { author: body.author, text: body.text }));
+      return json(
+        addReviewReply(cfg, body.path, body.id, {
+          author: typeof body.author === "string" ? body.author : undefined,
+          text: body.text,
+        })
+      );
     }
     if (pathname === "/api/reviews/item" && method === "DELETE") {
-      const body = await readJsonBody<{ path: string; id: string }>(req);
-      if (!body.path || !body.id) return errorJson("Missing path or id", 400);
+      const body = await readJsonBody<Record<string, unknown>>(req);
+      if (typeof body.path !== "string" || !body.path || typeof body.id !== "string" || !body.id) {
+        return errorJson("Missing path or id", 400);
+      }
       return json(deleteReviewItem(cfg, body.path, body.id));
     }
     if (pathname === "/api/reviews/clear-resolved" && method === "POST") {
-      const body = await readJsonBody<{ path: string }>(req);
-      if (!body.path) return errorJson("Missing path", 400);
+      const body = await readJsonBody<Record<string, unknown>>(req);
+      if (typeof body.path !== "string" || !body.path) return errorJson("Missing path", 400);
       return json(clearResolvedReviews(cfg, body.path));
     }
 
