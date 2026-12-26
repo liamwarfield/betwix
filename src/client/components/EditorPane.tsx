@@ -15,7 +15,6 @@ import {
   indentWithTab,
   invertedEffects,
   isolateHistory,
-  undo,
 } from "@codemirror/commands";
 import { search, searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { setDiagnostics, type Diagnostic } from "@codemirror/lint";
@@ -54,7 +53,6 @@ export interface EditorHandle {
     insert: string,
     meta: { id: string; docPath: string }
   ) => void;
-  undoLastEdit: () => void;
   getDocText: () => string;
   insertAtCursor: (text: string) => void;
   replaceAllContent: (nextContent: string) => void;
@@ -559,11 +557,6 @@ export const EditorPane = React.forwardRef<EditorHandle, EditorPaneProps>(
           annotations: isolateHistory.of("full"),
         });
         view.focus();
-      },
-      undoLastEdit() {
-        const view = viewRef.current;
-        if (!view) return;
-        undo(view);
       },
       getDocText(): string {
         return viewRef.current?.state.doc.toString() ?? "";

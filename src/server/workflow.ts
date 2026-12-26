@@ -105,7 +105,12 @@ export async function getGitStatus(cfg: InternalConfig): Promise<GitStatusRespon
     }
     const status = line.slice(0, 2).trim() || "?";
     const filePath = line.slice(3).trim();
-    if (filePath && filePath !== ".betwix" && !filePath.startsWith(".betwix/")) {
+    const isBetwixMeta =
+      filePath === ".betwix" ||
+      filePath.startsWith(".betwix/") ||
+      filePath.includes("/.betwix/") ||
+      filePath.endsWith("/.betwix");
+    if (filePath && !isBetwixMeta) {
       changes.push({ status, path: filePath });
     }
   }

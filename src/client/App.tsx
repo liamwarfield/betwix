@@ -123,7 +123,6 @@ export const App: React.FC = () => {
   const reviewStateRef = useRef(reviewState);
   const activeConflictTotalRef = useRef(activeConflictTotal);
   const inFlightReviewIdsRef = useRef<Set<string>>(new Set());
-  const revertingAcceptIdsRef = useRef<Set<string>>(new Set());
   activeDocRef.current = activeDoc;
   contentRef.current = content;
   savedContentRef.current = savedContent;
@@ -654,20 +653,43 @@ export const App: React.FC = () => {
           appliedReplacement: normalizedReplacement,
         });
 
-        // Re-verify document & anchor after the async PATCH in case the user switched files or edited the quote
+        // Re-verify document, merge state & anchor after the async PATCH
         if (activeDocRef.current?.path !== cur.path) {
-          void api.updateReviewItem(cur.path, liveItem.id, { status: "open" }).catch(() => {});
+          void api
+            .updateReviewItem(cur.path, liveItem.id, { status: "open" })
+            .then(() => {
+              void refreshReviewSummaries();
+              showToast("Cancelled applying suggestion because you switched files");
+            })
+            .catch((reopenErr) => {
+              showToast(
+                `Switched files before applying suggestion, and reopening it failed: ${
+                  reopenErr instanceof Error ? reopenErr.message : String(reopenErr)
+                }`
+              );
+            });
           return;
         }
         const postPatchDocText =
           editorRef.current?.getDocText() ?? contentRef.current.replace(/\r\n?/g, "\n");
         const postPatchAnchor = resolveReviewAnchor(postPatchDocText, liveItem.anchor);
-        if (!postPatchAnchor || postPatchAnchor.ambiguous) {
-          const reopened = await api
-            .updateReviewItem(cur.path, liveItem.id, { status: "open" })
-            .catch(() => null);
-          if (reopened) setReviewsForPath(cur.path, reopened.items, reopened.parseError);
-          showToast("Skipped applying suggestion because the passage changed during save");
+        if (activeConflictTotalRef.current > 0 || !postPatchAnchor || postPatchAnchor.ambiguous) {
+          try {
+            const reopened = await api.updateReviewItem(cur.path, liveItem.id, { status: "open" });
+            setReviewsForPath(cur.path, reopened.items, reopened.parseError);
+            void refreshReviewSummaries();
+            showToast(
+              activeConflictTotalRef.current > 0
+                ? "Skipped applying suggestion because an inline merge became active"
+                : "Skipped applying suggestion because the passage changed during save"
+            );
+          } catch (reopenErr) {
+            showToast(
+              `Skipped applying suggestion, but failed to reopen it: ${
+                reopenErr instanceof Error ? reopenErr.message : String(reopenErr)
+              }`
+            );
+          }
           return;
         }
 
@@ -691,7 +713,6 @@ export const App: React.FC = () => {
 
   const handleUndoAcceptedSuggestion = useCallback(
     (id: string, docPath: string) => {
-      if (revertingAcceptIdsRef.current.has(id)) return;
       void api
         .updateReviewItem(docPath, id, { status: "open" })
         .then((res) => {
